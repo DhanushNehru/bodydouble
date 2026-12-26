@@ -1,0 +1,160 @@
+// Everything the server remembers. A world is one complete, isolated backend: its own Redis
+// databases, buckets, inbox and webhooks. Nothing here touches a socket or a clock.
+
+namespace bodydouble
+
+pub const TEXT: u8 = 1
+pub const LIST: u8 = 2
+pub const HASH: u8 = 3
+pub const SET: u8 = 4
+pub const ZSET: u8 = 5
+
+/// One Redis value. Sets keep their members as hash keys, and sorted sets keep each score as text.
+pub struct Entry {
+    pub kind: u8
+    pub text: Vec<u8> = []
+    pub list: Vec<Vec<u8>> = []
+    pub hash: Map<Vec<u8>, Vec<u8>> = Map.new()
+    /// Unix milliseconds, or 0 for never.
+    pub expires: i64 = 0
+    /// Changes on every write, so that WATCH can tell.
+    pub version: u64 = 0
+}
+
+pub struct Keys {
+    pub map: Map<Vec<u8>, Entry> = Map.new()
+    pub clock: u64 = 0
+}
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub struct Object {
+    pub body: Vec<u8>
+    pub etag: str
+    pub headers: Vec<Header>
+    pub modified: i64
+}
+
+pub struct Bucket {
+    pub created: i64
+    pub objects: Map<str, Object> = Map.new()
+}
+
+pub struct Upload {
+    pub bucket: str
+    pub key: str
+    pub headers: Vec<Header>
+    pub parts: Map<u64, Vec<u8>> = Map.new()
+}
+
+pub struct Mail {
+    pub id: u64
+    pub from: str
+    pub to: Vec<str>
+    pub at: i64
+    pub raw: Vec<u8>
+}
+
+pub struct Hook {
+    pub id: u64
+    pub method: str
+    pub path: str
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+    pub at: i64
+}
+
+pub struct World {
+    pub name: str
+    pub live: bool = true
+    pub dbs: Vec<Keys> = []
+    pub buckets: Map<str, Bucket> = Map.new()
+    pub uploads: Map<str, Upload> = Map.new()
+    pub mail: Vec<Mail> = []
+    pub hooks: Vec<Hook> = []
+    pub next_id: u64 = 1
+}
+
+/// One Redis subscription.
+pub struct Sub {
+    pub conn: u64
+    pub world: u64
+    pub channel: Vec<u8>
+    pub pattern: bool
+    pub resp3: bool
+}
+
+/// Bytes for a connection other than the one being served.
+pub struct Out {
+    pub conn: u64
+    pub bytes: std.bytes.Bytes
+}
+
+pub struct Store {
+    pub worlds: Vec<World> = []
+    pub subs: Vec<Sub> = []
+    pub outbox: Vec<Out> = []
+    pub started: i64 = 0
+    pub mail_port: u16 = 4025
+}
+
+pub const DATABASES: u64 = 16
+
+pub fn World.fresh(name: str) -> World {
+    let w = World { name: name.clone() }
+    for _ in 0..DATABASES { w.dbs.push(Keys {}) }
+    w
+}
+
+pub fn World.take_id(mut w: World) -> u64 {
+    let id = w.next_id
+    w.next_id += 1
+    id
+}
+
+/// Letters, digits, dot, dash and underscore, up to 64 of them.
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The world's place in the list. Asking for a new name creates it.
+pub fn Store.world(mut s: Store, name: str) -> u64 {
+    for i in 0..s.worlds.len() {
+        if s.worlds[i].name == name {
+            s.worlds[i].live = true
+            return i
+        }
+    }
+    s.worlds.push(World.fresh(name))
+    s.worlds.len() - 1
+}
+
+pub fn Store.find(s: Store, name: str) -> Option<u64> {
+    for i in 0..s.worlds.len() {
+        if s.worlds[i].live && s.worlds[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Empties a world. Places in the list never move, because open connections remember them.
+pub fn Store.reset(mut s: Store, at: u64) {
+    let name = s.worlds[at].name.clone()
+    s.worlds[at] = World.fresh(name)
+}
+
+/// Replaces world `to` with a full copy of world `from`.
+pub fn Store.fork(mut s: Store, from: u64, to: str) {
+    let copy = s.worlds[from].clone()
+    copy.name = to.clone()
+    let at = s.world(to)
+    s.worlds[at] = copy
+}

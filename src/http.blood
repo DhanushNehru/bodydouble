@@ -1,0 +1,244 @@
+// HTTP/1.1: reading requests, writing responses, and deciding who answers.
+
+namespace bodydouble
+
+pub struct Request {
+    pub method: str
+    /// The path as it was sent, still percent-encoded.
+    pub path: str
+    pub query: Vec<Header>
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+    pub keep: bool
+}
+
+pub enum HttpParsed {
+    More
+    /// The client waits for a go-ahead before it sends its body.
+    WantsContinue
+    Bad { status: u64, why: str }
+    Ready { req: Request, used: u64 }
+}
+
+/// The value of header `name`, which must be lower case.
+pub fn header(list: Vec<Header>, name: str) -> Option<str> {
+    for h in list {
+        if h.name == name { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+pub fn decoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+pub fn lower(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in b { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.to_str() ?? ""
+}
+
+priv fn hex_of(b: [u8]) -> Option<u64> {
+    if b.len() == 0 || b.len() > 8 { return .None }
+    let n: u64 = 0
+    for c in b {
+        let .Some(d) = std.enc.hex_nibble(c) else { return .None }
+        n = n * 16 + d.to_u64()
+    }
+    .Some(n)
+}
+
+pub struct Chunks {
+    pub body: Vec<u8>
+    pub next: u64
+}
+
+/// Joins a chunked body that starts at `at`. `.None` until all of it is here. With `aws`, the
+/// size line may carry a signature.
+pub fn read_chunks(b: [u8], at: u64) -> Result<Option<Chunks>, str> {
+    let pieces: Vec<(u64, u64)> = []
+    let i = at
+    loop {
+        let .Some(end) = line_end(b, i) else { return .Ok(.None) }
+        let stop = std.bytes.find_byte(b, i, end, ';')
+        let .Some(size) = hex_of(b[i..stop]) else { return .Err("bad chunk size") }
+        i = end + 2
+        if size == 0 { break }
+        if size > MAX_BODY { return .Err("body too large") }
+        if i + size + 2 > b.len() { return .Ok(.None) }
+        pieces.push((i, i + size))
+        i += size + 2
+    }
+    // Trailers, up to an empty line.
+    loop {
+        let .Some(end) = line_end(b, i) else { return .Ok(.None) }
+        let last = end == i
+        i = end + 2
+        if last { break }
+    }
+    let body: Vec<u8> = []
+    for p in pieces { body.push_bytes(b[p.0..p.1]) }
+    .Ok(.Some(Chunks { body, next: i }))
+}
+
+pub fn read_query(text: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    if text.is_empty() { return out }
+    for piece in text.split("&") {
+        if piece.is_empty() { continue }
+        let at = piece.find("=") ?? piece.len()
+        let value = if at < piece.len() { decoded(piece[at + 1..]) } else { "" }
+        out.push(Header { name: decoded(piece[0..at]), value })
+    }
+    out
+}
+
+pub fn read_request(b: [u8], from: u64) -> HttpParsed {
+    let .Some(first) = line_end(b, from) else {
+        return if b.len() - from > 65536 { .Bad { status: 414, why: "request line too long" } } else { .More }
+    }
+    let words = text_of(b[from..first]).split(" ")
+    if words.len() != 3 || words[1].is_empty() { return .Bad { status: 400, why: "bad request line" } }
+    let headers: Vec<Header> = []
+    let at = first + 2
+    loop {
+        let .Some(end) = line_end(b, at) else {
+            return if b.len() - from > 262144 { .Bad { status: 431, why: "headers too large" } } else { .More }
+        }
+        if end == at {
+            at += 2
+            break
+        }
+        let colon = std.bytes.find_byte(b, at, end, ':')
+        if colon == end { return .Bad { status: 400, why: "bad header" } }
+        headers.push(Header { name: lower(b[at..colon]), value: text_of(std.bytes.trim_ascii(b[colon + 1..end])) })
+        at = end + 2
+    }
+    let waits = lower(std.bytes.of_str(header(headers, "expect") ?? "")) == "100-continue"
+    let body: Vec<u8> = []
+    if lower(std.bytes.of_str(header(headers, "transfer-encoding") ?? "")).contains("chunked") {
+        match read_chunks(b, at) {
+            .Err(why) => return .Bad { status: 400, why: why.clone() },
+            .Ok(got) => {
+                if got is .Some(x) {
+                    body = x.body.clone()
+                    at = x.next
+                } else {
+                    return if waits && at == b.len() { .WantsContinue } else { .More }
+                }
+            }
+        }
+    } else if header(headers, "content-length") is .Some(text) {
+        let n = int_of(std.bytes.of_str(text)) ?? -1
+        if n < 0 { return .Bad { status: 400, why: "bad content-length" } }
+        if n.to_u64() > MAX_BODY { return .Bad { status: 413, why: "body too large" } }
+        let stop = at + n.to_u64()
+        if stop > b.len() { return if waits && at == b.len() { .WantsContinue } else { .More } }
+        body.push_bytes(b[at..stop])
+        at = stop
+    }
+    let target = words[1].clone()
+    // An absolute target, as a proxy would send.
+    if target.starts_with("http://") {
+        let slash = target.find_from("/", 7) ?? target.len()
+        target = if slash < target.len() { target[slash..].clone() } else { "/" }
+    }
+    let mark = target.find("?") ?? target.len()
+    let query = if mark < target.len() { read_query(target[mark + 1..]) } else { [] }
+    let connection = lower(std.bytes.of_str(header(headers, "connection") ?? ""))
+    let keep = !connection.contains("close") && (words[2] == "HTTP/1.1" || connection.contains("keep-alive"))
+    let req = Request { method: words[0].clone(), path: target[0..mark].clone(), query, headers, body, keep }
+    .Ready { req, used: at - from }
+}
+
+pub struct Response {
+    pub status: u64 = 200
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+    /// What to report as the length of a HEAD response.
+    pub length: Option<u64> = .None
+}
+
+pub fn Response.add(mut r: Response, name: str, value: str) {
+    r.headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn reply(status: u64, mime: str, body: str) -> Response {
+    let r = Response { status, body: std.bytes.of_str(body) }
+    r.add("Content-Type", mime)
+    r
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        206 => "Partial Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        416 => "Range Not Satisfiable",
+        501 => "Not Implemented",
+        _ => "Error",
+    }
+}
+
+priv fn send(mut c: Conn, method: str, keep: bool, r: Response) {
+    c.tx.push_str("HTTP/1.1 ${r.status} ${reason(r.status)}\r\n")
+    for h in r.headers {
+        // A stored value must never start a header of its own.
+        let value = h.value.replace("\r", " ").replace("\n", " ")
+        c.tx.push_str("${h.name}: $value\r\n")
+    }
+    let size = r.length ?? r.body.len()
+    if r.status != 204 && r.status != 304 { c.tx.push_str("Content-Length: $size\r\n") }
+    if !keep { c.tx.push_str("Connection: close\r\n") }
+    c.tx.push_str("\r\n")
+    if method != "HEAD" && r.status != 204 && r.status != 304 { c.tx.push_bytes(r.body) }
+    if !keep { c.closing = true }
+}
+
+priv fn feed_http(mut s: Store, mut c: Conn, now: i64) {
+    let at: u64 = 0
+    while !c.closing && at < c.rx.len() {
+        match read_request(c.rx.view_of(), at) {
+            .More => break,
+            .WantsContinue => {
+                if !c.continued { c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+                c.continued = true
+                break
+            }
+            .Bad { status, why } => send(mut c, "GET", false, reply(status, "text/plain", "$why\n")),
+            .Ready { req, used } => {
+                at += used
+                c.continued = false
+                let r = answer(mut s, req, now)
+                send(mut c, req.method, req.keep, r)
+            }
+        }
+    }
+    c.rx.consume(at)
+}
+
+/// Everything under `/_/` belongs to Body Double. The rest is S3, except that a browser opening
+/// the front page sees the dashboard.
+pub fn answer(mut s: Store, req: Request, now: i64) -> Response {
+    if req.path.starts_with("/_/hook/") { return take_hook(mut s, req, now) }
+    if req.path == "/_" || req.path.starts_with("/_/") { return control(mut s, req, now) }
+    let from_browser = (header(req.headers, "accept") ?? "").contains("text/html")
+    if req.path == "/" && req.method == "GET" && from_browser && s3_login(req) is .None { return dashboard(s) }
+    s3(mut s, req, now)
+}
+
+pub fn dashboard(s: Store) -> Response {
+    let r = reply(200, "text/html; charset=utf-8", PAGE.replace("MAIL_PORT", "${s.mail_port}"))
+    r.add("Cache-Control", "no-store")
+    r
+}

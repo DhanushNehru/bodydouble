@@ -1,0 +1,472 @@
+// The S3 API, path style (`/bucket/key`) and host style (`bucket.localhost`). Signatures are not
+// checked: the access key only picks the world.
+
+namespace bodydouble
+
+const XML_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+const XMLNS: str = "xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""
+
+pub fn xml_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        match s.byte(i) {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            c => out.push_byte(c),
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn from_xml(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#13;", "\r").replace("&amp;", "&")
+}
+
+/// The text inside every `<tag>` in `s`.
+pub fn tags(s: str, tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let at: u64 = 0
+    while at < s.len() {
+        let from = s.find_from(open, at) ?? s.len()
+        if from == s.len() { break }
+        let start = from + open.len()
+        let stop = s.find_from(close, start) ?? s.len()
+        if stop == s.len() { break }
+        out.push(s[start..stop].clone())
+        at = stop + close.len()
+    }
+    out
+}
+
+pub fn iso_time(ms: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: ms * 1000000 })
+    let part = ms % 1000
+    let zeros = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    "${std.time.format_civil(dt, "%FT%T")}.$zeros${part}Z"
+}
+
+priv fn http_time(ms: i64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: ms * 1000000 }), "%a, %d %b %Y %T GMT")
+}
+
+priv fn md5_hex(b: [u8]) -> str { std.enc.hex_str(std.crypto.md5(b)) }
+
+/// The access key the request was signed with, in any of the four ways S3 allows.
+pub fn s3_login(req: Request) -> Option<str> {
+    if header(req.headers, "authorization") is .Some(auth) {
+        let at = auth.find("Credential=") ?? auth.len()
+        if at < auth.len() {
+            let rest = auth[at + 11..].clone()
+            return .Some(rest[0..rest.find("/") ?? rest.len()].clone())
+        }
+        if auth.starts_with("AWS ") { return .Some(auth[4..auth.find(":") ?? auth.len()].clone()) }
+    }
+    for h in req.query {
+        if h.name == "X-Amz-Credential" { return .Some(h.value[0..h.value.find("/") ?? h.value.len()].clone()) }
+        if h.name == "AWSAccessKeyId" { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+priv fn xml(status: u64, body: str) -> Response {
+    reply(status, "application/xml", "$XML_HEAD$body")
+}
+
+priv fn s3_error(status: u64, code: str, message: str) -> Response {
+    xml(status, "<Error><Code>$code</Code><Message>${xml_text(message)}</Message></Error>")
+}
+
+priv fn no_bucket() -> Response { s3_error(404, "NoSuchBucket", "The specified bucket does not exist") }
+priv fn no_key() -> Response { s3_error(404, "NoSuchKey", "The specified key does not exist.") }
+
+priv fn has(q: Vec<Header>, name: str) -> bool { header(q, name) is .Some(_) }
+
+pub fn s3(mut s: Store, req: Request, now: i64) -> Response {
+    let r = s3_answer(mut s, req, now)
+    r.add("x-amz-request-id", "BODYDOUBLE")
+    if header(req.headers, "origin") is .Some(_) {
+        r.add("Access-Control-Allow-Origin", "*")
+        r.add("Access-Control-Expose-Headers", "ETag, x-amz-request-id, x-amz-version-id")
+    }
+    r
+}
+
+priv fn s3_answer(mut s: Store, req: Request, now: i64) -> Response {
+    if req.method == "OPTIONS" {
+        let r = Response { status: 204 }
+        r.add("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, HEAD")
+        r.add("Access-Control-Allow-Headers", header(req.headers, "access-control-request-headers") ?? "*")
+        return r
+    }
+    let name = s3_login(req) ?? "default"
+    if !valid_name(name) {
+        return s3_error(403, "InvalidAccessKeyId", "The access key picks a world: up to 64 letters, digits, dots, dashes and underscores.")
+    }
+    let w = s.world(name)
+    let path = req.path[1..].clone()
+    let host = header(req.headers, "host") ?? ""
+    let dot = host.find(".localhost") ?? host.len()
+    if dot < host.len() { path = "${host[0..dot]}/$path" }
+    if path.is_empty() {
+        if req.method != "GET" { return s3_error(405, "MethodNotAllowed", "Name a bucket.") }
+        return list_buckets(s.worlds[w])
+    }
+    let slash = path.find("/") ?? path.len()
+    let bucket = decoded(path[0..slash])
+    let key = if slash < path.len() { decoded(path[slash + 1..]) } else { "" }
+    if key.is_empty() { bucket_request(mut s.worlds[w], req, bucket, now) } else { object_request(mut s.worlds[w], req, bucket, key, now) }
+}
+
+priv fn list_buckets(w: World) -> Response {
+    let names = w.buckets.keys()
+    names.sort()
+    let rows = ""
+    for name in names {
+        if w.buckets.get_view(name) is .Some(b) {
+            rows.push("<Bucket><Name>${xml_text(name)}</Name><CreationDate>${iso_time(b.created)}</CreationDate></Bucket>")
+        }
+    }
+    xml(200, "<ListAllMyBucketsResult $XMLNS><Owner><ID>bodydouble</ID><DisplayName>${w.name}</DisplayName></Owner><Buckets>$rows</Buckets></ListAllMyBucketsResult>")
+}
+
+/// Settings that real S3 keeps per bucket or object, and Body Double does not.
+priv fn unsupported(q: Vec<Header>) -> Option<str> {
+    for name in ["acl", "tagging", "policy", "cors", "lifecycle", "notification", "website", "replication", "encryption", "object-lock", "legal-hold", "retention", "torrent", "select", "versions", "logging", "accelerate", "requestPayment", "publicAccessBlock", "ownershipControls"] {
+        if has(q, name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn bucket_request(mut w: World, req: Request, bucket: str, now: i64) -> Response {
+    if unsupported(req.query) is .Some(what) {
+        return s3_error(501, "NotImplemented", "Body Double does not support ?$what.")
+    }
+    let there = w.buckets.contains(bucket)
+    if req.method == "PUT" {
+        if has(req.query, "versioning") { return s3_error(501, "NotImplemented", "Body Double does not keep versions.") }
+        if !there { w.buckets.insert(bucket.clone(), Bucket { created: now }) }
+        let r = Response {}
+        r.add("Location", "/$bucket")
+        return r
+    }
+    if !there { return no_bucket() }
+    match req.method {
+        "HEAD" => Response {},
+        "DELETE" => {
+            if w.buckets.get_view(bucket) is .Some(b) && !b.objects.is_empty() {
+                return s3_error(409, "BucketNotEmpty", "The bucket you tried to delete is not empty")
+            }
+            let _ = w.buckets.remove(bucket)
+            Response { status: 204 }
+        }
+        "POST" => {
+            if !has(req.query, "delete") { return s3_error(501, "NotImplemented", "Body Double does not support form uploads.") }
+            delete_many(mut w, bucket, text_of(body_of(req)))
+        }
+        "GET" => {
+            if has(req.query, "location") { return xml(200, "<LocationConstraint $XMLNS/>") }
+            if has(req.query, "versioning") { return xml(200, "<VersioningConfiguration $XMLNS/>") }
+            if has(req.query, "uploads") { return xml(200, "<ListMultipartUploadsResult $XMLNS><Bucket>${xml_text(bucket)}</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>") }
+            list_objects(w, req, bucket)
+        }
+        _ => s3_error(405, "MethodNotAllowed", "The specified method is not allowed against this resource."),
+    }
+}
+
+priv fn delete_many(mut w: World, bucket: str, body: str) -> Response {
+    let quiet = body.contains("<Quiet>true</Quiet>")
+    let rows = ""
+    let at = w.buckets.index_of_opt(bucket) ?? 0
+    let all = w.buckets.values_view_mut()
+    for raw in tags(body, "Key") {
+        let _ = all[at].objects.remove(from_xml(raw))
+        if !quiet { rows.push("<Deleted><Key>$raw</Key></Deleted>") }
+    }
+    xml(200, "<DeleteResult $XMLNS>$rows</DeleteResult>")
+}
+
+priv fn list_objects(w: World, req: Request, bucket: str) -> Response {
+    let .Some(b) = w.buckets.get_view(bucket) else { return no_bucket() }
+    let v2 = (header(req.query, "list-type") ?? "") == "2"
+    let prefix = header(req.query, "prefix") ?? ""
+    let delimiter = header(req.query, "delimiter") ?? ""
+    let encode = (header(req.query, "encoding-type") ?? "") == "url"
+    let most: u64 = 1000
+    if header(req.query, "max-keys") is .Some(text) {
+        let n = int_of(std.bytes.of_str(text)) ?? -1
+        if n < 0 { return s3_error(400, "InvalidArgument", "max-keys must be a number from 0 up.") }
+        if n < 1000 { most = n.to_u64() }
+    }
+    // The continuation token is simply the last name of the page before.
+    let after = if v2 { header(req.query, "continuation-token") ?? (header(req.query, "start-after") ?? "") } else { header(req.query, "marker") ?? "" }
+    let names = b.objects.keys()
+    names.sort()
+    let rows = ""
+    let groups = ""
+    let count: u64 = 0
+    let last = ""
+    let group = ""
+    let cut = false
+    for name in names {
+        if !name.starts_with(prefix) || (!after.is_empty() && std.bytes.cmp(std.bytes.of_str(name), std.bytes.of_str(after)) != Ordering.Greater) { continue }
+        let folder = ""
+        if !delimiter.is_empty() {
+            let at = name.find_from(delimiter, prefix.len()) ?? name.len()
+            if at < name.len() { folder = name[0..at + delimiter.len()].clone() }
+        }
+        // Names in a folder that was already listed, on this page or the one before.
+        if !folder.is_empty() && (folder == group || folder == after) { continue }
+        if count == most {
+            cut = most > 0
+            break
+        }
+        count += 1
+        if !folder.is_empty() {
+            group = folder.clone()
+            last = folder.clone()
+            groups.push("<CommonPrefixes><Prefix>${listed(folder, encode)}</Prefix></CommonPrefixes>")
+        } else if b.objects.get_view(name) is .Some(o) {
+            last = name.clone()
+            rows.push("<Contents><Key>${listed(name, encode)}</Key><LastModified>${iso_time(o.modified)}</LastModified><ETag>&quot;${o.etag}&quot;</ETag><Size>${o.body.len()}</Size><StorageClass>STANDARD</StorageClass></Contents>")
+        }
+    }
+    let more = ""
+    if cut {
+        more = if v2 { "<NextContinuationToken>${xml_text(last)}</NextContinuationToken>" } else { "<NextMarker>${listed(last, encode)}</NextMarker>" }
+    }
+    let kind = if encode { "<EncodingType>url</EncodingType>" } else { "" }
+    let extra = if v2 { "<KeyCount>$count</KeyCount>" } else { "<Marker>${listed(after, encode)}</Marker>" }
+    let mark = if delimiter.is_empty() { "" } else { "<Delimiter>${listed(delimiter, encode)}</Delimiter>" }
+    xml(200, "<ListBucketResult $XMLNS><Name>${xml_text(bucket)}</Name><Prefix>${listed(prefix, encode)}</Prefix>$mark$kind<MaxKeys>$most</MaxKeys><IsTruncated>$cut</IsTruncated>$extra$more$rows$groups</ListBucketResult>")
+}
+
+priv fn listed(name: str, encode: bool) -> str {
+    if !encode { return xml_text(name) }
+    let out = ""
+    std.enc.push_percent(mut out, name, .Component)
+    out.replace("%2F", "/")
+}
+
+/// The body, taken out of the signed chunks that AWS tools wrap uploads in.
+pub fn body_of(req: Request) -> Vec<u8> {
+    let wrapped = (header(req.headers, "content-encoding") ?? "").contains("aws-chunked")
+        || (header(req.headers, "x-amz-content-sha256") ?? "").starts_with("STREAMING-")
+    if wrapped {
+        if read_chunks(req.body, 0) is .Ok(got) {
+            if got is .Some(x) { return x.body.clone() }
+        }
+    }
+    req.body.clone()
+}
+
+/// The headers that S3 stores with an object and sends back.
+priv fn kept_headers(req: Request) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for h in req.headers {
+        let plain = h.name == "content-type" || h.name == "cache-control" || h.name == "content-disposition" || h.name == "content-language" || h.name == "expires"
+        if plain || h.name.starts_with("x-amz-meta-") {
+            out.push(h.clone())
+        } else if h.name == "content-encoding" {
+            let rest: Vec<str> = []
+            for piece in h.value.split(",") {
+                let p = piece.trim()
+                if !p.is_empty() && p != "aws-chunked" { rest.push(p) }
+            }
+            if !rest.is_empty() { out.push(Header { name: "content-encoding", value: std.text.join(rest, ", ") }) }
+        }
+    }
+    out
+}
+
+priv fn store_object(mut w: World, bucket: str, key: str, move o: Object) {
+    let .Some(at) = w.buckets.index_of_opt(bucket) else { return }
+    let all = w.buckets.values_view_mut()
+    all[at].objects.insert(key.clone(), o)
+}
+
+priv fn find_object(w: World, bucket: str, key: str) -> Option<Object> {
+    let .Some(b) = w.buckets.get_view(bucket) else { return .None }
+    b.objects.get_cloned(key)
+}
+
+priv fn object_request(mut w: World, req: Request, bucket: str, key: str, now: i64) -> Response {
+    if unsupported(req.query) is .Some(what) {
+        return s3_error(501, "NotImplemented", "Body Double does not support ?$what.")
+    }
+    if !w.buckets.contains(bucket) { return no_bucket() }
+    let upload = header(req.query, "uploadId") ?? ""
+    match req.method {
+        "PUT" => {
+            if !upload.is_empty() { return put_part(mut w, req, upload) }
+            put_object(mut w, req, bucket, key, now)
+        }
+        "GET" | "HEAD" => get_object(w, req, bucket, key),
+        "DELETE" => {
+            if !upload.is_empty() {
+                if w.uploads.remove(upload) is .None { return no_upload() }
+                return Response { status: 204 }
+            }
+            let at = w.buckets.index_of_opt(bucket) ?? 0
+            let all = w.buckets.values_view_mut()
+            let _ = all[at].objects.remove(key)
+            Response { status: 204 }
+        }
+        "POST" => {
+            if has(req.query, "uploads") {
+                let id = "upload-${w.take_id()}"
+                w.uploads.insert(id.clone(), Upload { bucket: bucket.clone(), key: key.clone(), headers: kept_headers(req) })
+                return xml(200, "<InitiateMultipartUploadResult $XMLNS><Bucket>${xml_text(bucket)}</Bucket><Key>${xml_text(key)}</Key><UploadId>$id</UploadId></InitiateMultipartUploadResult>")
+            }
+            if upload.is_empty() { return s3_error(405, "MethodNotAllowed", "The specified method is not allowed against this resource.") }
+            finish_upload(mut w, req, upload, now)
+        }
+        _ => s3_error(405, "MethodNotAllowed", "The specified method is not allowed against this resource."),
+    }
+}
+
+priv fn no_upload() -> Response { s3_error(404, "NoSuchUpload", "The specified upload does not exist.") }
+
+/// The object named by `x-amz-copy-source`.
+priv fn copy_source(w: World, source: str) -> Option<Object> {
+    let path = decoded(source[0..source.find("?") ?? source.len()])
+    if path.starts_with("/") { path = path[1..].clone() }
+    let slash = path.find("/") ?? path.len()
+    if slash == path.len() { return .None }
+    let bucket = path[0..slash].clone()
+    let key = path[slash + 1..].clone()
+    find_object(w, bucket, key)
+}
+
+priv fn put_object(mut w: World, req: Request, bucket: str, key: str, now: i64) -> Response {
+    let there = find_object(w, bucket, key)
+    if (header(req.headers, "if-none-match") ?? "") == "*" && there is .Some(_) {
+        return s3_error(412, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+    }
+    if header(req.headers, "if-match") is .Some(want) {
+        let ok = if there is .Some(o) { want.replace("\"", "") == o.etag } else { false }
+        if !ok { return s3_error(412, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold") }
+    }
+    if header(req.headers, "x-amz-copy-source") is .Some(source) {
+        let .Some(o) = copy_source(w, source) else { return no_key() }
+        if (header(req.headers, "x-amz-metadata-directive") ?? "") == "REPLACE" { o.headers = kept_headers(req) }
+        o.modified = now
+        let etag = o.etag.clone()
+        store_object(mut w, bucket, key, o)
+        return xml(200, "<CopyObjectResult $XMLNS><LastModified>${iso_time(now)}</LastModified><ETag>&quot;$etag&quot;</ETag></CopyObjectResult>")
+    }
+    let body = body_of(req)
+    let etag = md5_hex(body)
+    store_object(mut w, bucket, key, Object { body, etag: etag.clone(), headers: kept_headers(req), modified: now })
+    let r = Response {}
+    r.add("ETag", "\"$etag\"")
+    r
+}
+
+priv fn put_part(mut w: World, req: Request, upload: str) -> Response {
+    let n = int_of(std.bytes.of_str(header(req.query, "partNumber") ?? "")) ?? 0
+    if n < 1 || n > 10000 { return s3_error(400, "InvalidArgument", "Part number must be an integer between 1 and 10000") }
+    let .Some(at) = w.uploads.index_of_opt(upload) else { return no_upload() }
+    let body = body_of(req)
+    let copied = header(req.headers, "x-amz-copy-source")
+    if copied is .Some(source) {
+        let .Some(o) = copy_source(w, source) else { return no_key() }
+        body = o.body.clone()
+        if header(req.headers, "x-amz-copy-source-range") is .Some(text) {
+            let .Some(r) = byte_range(text, body.len()) else { return s3_error(416, "InvalidRange", "The requested range is not satisfiable") }
+            body = body.slice(r.0, r.1)
+        }
+    }
+    let etag = md5_hex(body)
+    let all = w.uploads.values_view_mut()
+    all[at].parts.insert(n.to_u64(), body)
+    if copied is .Some(_) { return xml(200, "<CopyPartResult $XMLNS><ETag>&quot;$etag&quot;</ETag></CopyPartResult>") }
+    let r = Response {}
+    r.add("ETag", "\"$etag\"")
+    r
+}
+
+priv fn finish_upload(mut w: World, req: Request, upload: str, now: i64) -> Response {
+    let .Some(u) = w.uploads.get_cloned(upload) else { return no_upload() }
+    let body: Vec<u8> = []
+    let sums: Vec<u8> = []
+    let count: u64 = 0
+    let last: i64 = 0
+    for text in tags(text_of(body_of(req)), "PartNumber") {
+        let n = int_of(std.bytes.of_str(text.trim())) ?? 0
+        if n <= last { return s3_error(400, "InvalidPartOrder", "The list of parts was not in ascending order.") }
+        last = n
+        let .Some(part) = u.parts.get_view(n.to_u64()) else { return s3_error(400, "InvalidPart", "One or more of the specified parts could not be found.") }
+        body.push_bytes(part.view_of())
+        sums.push_bytes(std.crypto.md5(part.view_of()))
+        count += 1
+    }
+    if count == 0 { return s3_error(400, "MalformedXML", "The upload names no parts.") }
+    let etag = "${md5_hex(sums)}-$count"
+    store_object(mut w, u.bucket, u.key, Object { body, etag: etag.clone(), headers: u.headers.clone(), modified: now })
+    let _ = w.uploads.remove(upload)
+    xml(200, "<CompleteMultipartUploadResult $XMLNS><Location>/${xml_text(u.bucket)}/${xml_text(u.key)}</Location><Bucket>${xml_text(u.bucket)}</Bucket><Key>${xml_text(u.key)}</Key><ETag>&quot;$etag&quot;</ETag></CompleteMultipartUploadResult>")
+}
+
+/// `bytes=0-9`, `bytes=5-` or `bytes=-3` as a plain range.
+pub fn byte_range(text: str, size: u64) -> Option<(u64, u64)> {
+    if !text.starts_with("bytes=") || size == 0 { return .None }
+    let rest = text[6..].clone()
+    let dash = rest.find("-") ?? rest.len()
+    if dash == rest.len() { return .None }
+    let a = int_of(std.bytes.of_str(rest[0..dash]))
+    let b = int_of(std.bytes.of_str(rest[dash + 1..]))
+    if dash == 0 {
+        let .Some(n) = b else { return .None }
+        if n <= 0 { return .None }
+        let k = n.to_u64()
+        return .Some((if k > size { 0 } else { size - k }, size))
+    }
+    let .Some(from) = a else { return .None }
+    let to = b ?? size.to_i64() - 1
+    if from < 0 || from.to_u64() >= size || to < from { return .None }
+    .Some((from.to_u64(), if to.to_u64() >= size { size } else { to.to_u64() + 1 }))
+}
+
+priv fn get_object(w: World, req: Request, bucket: str, key: str) -> Response {
+    let .Some(b) = w.buckets.get_view(bucket) else { return no_bucket() }
+    let .Some(o) = b.objects.get_view(key) else { return no_key() }
+    let r = Response {}
+    let typed = false
+    for h in o.headers {
+        let given = header(req.query, "response-${h.name}")
+        if h.name == "content-type" { typed = true }
+        r.add(h.name, given ?? h.value.clone())
+    }
+    if !typed { r.add("content-type", header(req.query, "response-content-type") ?? "binary/octet-stream") }
+    if header(o.headers, "content-disposition") is .None && header(req.query, "response-content-disposition") is .Some(d) {
+        r.add("content-disposition", d)
+    }
+    r.add("ETag", "\"${o.etag}\"")
+    r.add("Last-Modified", http_time(o.modified))
+    r.add("Accept-Ranges", "bytes")
+    if (header(req.headers, "if-none-match") ?? "").replace("\"", "") == o.etag {
+        r.status = 304
+        return r
+    }
+    if header(req.headers, "if-match") is .Some(want) {
+        if want != "*" && want.replace("\"", "") != o.etag {
+            return s3_error(412, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+        }
+    }
+    let from: u64 = 0
+    let to = o.body.len()
+    if header(req.headers, "range") is .Some(text) {
+        let .Some(part) = byte_range(text, to) else { return s3_error(416, "InvalidRange", "The requested range is not satisfiable") }
+        r.status = 206
+        r.add("Content-Range", "bytes ${part.0}-${part.1 - 1}/$to")
+        from = part.0
+        to = part.1
+    }
+    if req.method == "HEAD" { r.length = .Some(to - from) } else { r.body = o.body.slice(from, to) }
+    r
+}

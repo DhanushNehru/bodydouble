@@ -1,0 +1,226 @@
+// The only file that touches sockets. One thread waits for whichever client is ready, hands its
+// bytes to `feed`, and sends back what `feed` wrote.
+
+namespace bodydouble
+
+pub struct Options {
+    pub host: str = ""
+    pub port: u16 = 4000
+    pub mail_port: u16 = 4025
+}
+
+pub linear struct Peer {
+    fd: std.os.Fd
+    raw: i32
+    conn: Conn
+    sent: u64
+    writing: bool
+    gone: bool
+}
+
+linear struct Door {
+    fd: std.os.Fd
+    mail: bool
+}
+
+const FIRST_CONN: u64 = 16
+const READ_SIZE: u64 = 262144
+/// How often to look at clients that wait in a blocking pop, in nanoseconds.
+const WAIT_STEP: u64 = 10_000_000
+
+priv fn token(n: u64) -> std.sys.Token { std.sys.Token { raw: n } }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+priv fn addresses(o: Options, port: u16) -> Vec<std.sys.SocketAddr> fails { std.Malformed } {
+    if o.host.is_empty() { return [std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)] }
+    [std.sys.SocketAddr.parse_ip(o.host, port)?]
+}
+
+pub fn serve(o: Options, started: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    let poll = std.sys.Poll.open()?
+    let doors = Vec.new_linear<Door>()
+    defer doors.drain_with { move d => close_door(move d) }
+    for mail in [false, true] {
+        let first = true
+        for addr in addresses(o, if mail { o.mail_port } else { o.port })? {
+            let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })
+            match move got {
+                .Ok(fd) => {
+                    let raw = std.os.Fd.borrow(fd).raw_fd()
+                    let n = doors.len_linear()
+                    doors.push_linear(Door { fd, mail })
+                    std.sys.Net.set_nonblocking(doors[n].fd, true)?
+                    std.sys.Poll.register(mut poll, raw, token(n), std.sys.Interest.of(.Readable))?
+                }
+                // A machine without IPv6 is fine as long as the first address works.
+                .Err(e) => { if first { fail e } }
+            }
+            first = false
+        }
+    }
+    let took = (std.sys.Clock.now() - started) / 1000
+    std.sys.Stdio.write_out(banner(o, took))?
+
+    let s = Store { started: now_ms(), mail_port: o.mail_port }
+    let _ = s.world("default")
+    let peers = Vec.new_linear<Peer>()
+    defer peers.drain_with { move p => close_peer(move p) }
+    let events: Vec<std.sys.PollEvent> = []
+    let next_id = FIRST_CONN
+    while true {
+        let waiting = false
+        for p in peers.view_linear() {
+            if !p.conn.waiting.is_empty() { waiting = true }
+        }
+        let timeout: Option<u64> = if waiting { .Some(WAIT_STEP) } else { .None }
+        let _ = std.sys.Poll.wait(mut poll, mut events, timeout)?
+        let now = now_ms()
+        for e in events {
+            if e.token.raw < FIRST_CONN {
+                accept_all(mut poll, mut peers, doors, e.token.raw, mut next_id)
+                continue
+            }
+            let .Some(i) = peer_at(peers, e.token.raw) else { continue }
+            if e.readable || e.hangup { read_some(mut s, mut peers[i], now) }
+            deliver(mut s, mut peers)
+        }
+        for i in 0..peers.len_linear() {
+            if !peers[i].conn.waiting.is_empty() { retry(mut s, mut peers[i].conn, now) }
+        }
+        deliver(mut s, mut peers)
+        let i: u64 = 0
+        while i < peers.len_linear() {
+            flush(mut poll, mut peers[i])
+            if peers[i].gone {
+                s.leave(peers[i].conn.id)
+                std.sys.Poll.deregister(mut poll, peers[i].raw) ?? ()
+                let last = peers.len_linear() - 1
+                peers.swap(i, last)
+                let last_one: Result<Peer, std.NotFound> = try peers.pop_linear()
+                match move last_one {
+                    .Ok(p) => close_peer(move p),
+                    .Err(_) => {}
+                }
+            } else {
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn close_door(move d: Door) needs { std.sys.Net } {
+    let Door { fd, mail: _ } = move d
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_peer(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, raw: _, conn: _, sent: _, writing: _, gone: _ } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn peer_at(peers: Vec<Peer>, id: u64) -> Option<u64> {
+    for i in 0..peers.len_linear() {
+        if peers[i].conn.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn accept_all(mut poll: std.sys.Poller, mut peers: Vec<Peer>, doors: Vec<Door>, door: u64, mut next_id: u64)
+    needs { std.sys.Net, std.sys.Poll } {
+    // A bounded number at a time, so that a flood of new clients cannot starve the others.
+    for _ in 0u64..256 {
+        let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(doors[door].fd)
+        match move got {
+            .Err(_) => return,
+            .Ok(fd) => {
+                let raw = std.os.Fd.borrow(fd).raw_fd()
+                let conn = Conn { id: next_id }
+                next_id += 1
+                if doors[door].mail { greet(mut conn) }
+                let ok: Option<()> = try {
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    std.sys.Poll.register(mut poll, raw, token(conn.id), std.sys.Interest.of(.Readable))?
+                }
+                peers.push_linear(Peer { fd, raw, conn, sent: 0, writing: false, gone: ok is .None })
+            }
+        }
+    }
+}
+
+priv fn read_some(mut s: Store, mut p: Peer, now: i64) needs { std.sys.Net } {
+    if p.gone { return }
+    let ended = false
+    for _ in 0u64..8 {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(p.fd, mut p.conn.rx, READ_SIZE)
+        match got {
+            .Ok(0) => {
+                ended = true
+                break
+            }
+            .Ok(n) => { if n < READ_SIZE { break } }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.WouldBlock {
+                    p.gone = true
+                    return
+                }
+                break
+            }
+        }
+    }
+    feed(mut s, mut p.conn, now)
+    if ended { p.conn.closing = true }
+}
+
+/// Moves published messages to the clients they are for.
+priv fn deliver(mut s: Store, mut peers: Vec<Peer>) {
+    if s.outbox.is_empty() { return }
+    let all = std.mem.replace(mut s.outbox, [])
+    for o in all {
+        if peer_at(peers, o.conn) is .Some(i) { peers[i].conn.tx.push_bytes(o.bytes.view_of()) }
+    }
+}
+
+priv fn flush(mut poll: std.sys.Poller, mut p: Peer) needs { std.sys.Net, std.sys.Poll } {
+    while !p.gone && p.sent < p.conn.tx.len() {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(p.fd, p.conn.tx, p.sent)
+        match got {
+            .Ok(n) => { p.sent += n }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.WouldBlock { p.gone = true }
+                break
+            }
+        }
+    }
+    let all_out = p.sent == p.conn.tx.len()
+    if all_out {
+        p.conn.tx.clear()
+        p.sent = 0
+        if p.conn.closing { p.gone = true }
+    }
+    if !p.gone && p.writing == all_out {
+        p.writing = !all_out
+        let want = std.sys.Interest.of(.Readable)
+        if p.writing { want = want.with(.Writable) }
+        let ok: Option<()> = try std.sys.Poll.modify(mut poll, p.raw, token(p.conn.id), want)
+        if ok is .None { p.gone = true }
+    }
+}
+
+priv fn banner(o: Options, micros: u64) -> str {
+    let host = if o.host.is_empty() || o.host == "0.0.0.0" { "localhost" } else { o.host.clone() }
+    """
+    Body Double is ready (started in ${micros / 1000}.${micros % 1000 / 100} ms)
+
+      Dashboard  http://$host:${o.port}
+      Redis      redis://:WORLD@$host:${o.port}
+      S3         http://$host:${o.port}          access key WORLD, any secret
+      Webhooks   http://$host:${o.port}/_/hook/WORLD
+      Mail       smtp://WORLD:x@$host:${o.mail_port}
+
+    WORLD is any name you like. Each one is a separate, empty backend.
+    Everything lives in memory and is gone when you stop. Ctrl-C to stop.
+
+    """
+}

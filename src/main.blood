@@ -1,0 +1,72 @@
+namespace bodydouble
+
+const VERSION: str = "0.1.0"
+
+const HELP: str = """
+Body Double stands in for Redis, S3, a mail server and a webhook catcher.
+
+usage: bodydouble [--port 4000] [--mail-port 4025] [--host ADDRESS]
+
+  --port N        Redis, S3, webhooks and the dashboard share this port
+  --mail-port N   the mail server
+  --host ADDRESS  the address to listen on. Without it, only this computer can connect.
+                  0.0.0.0 lets anyone on your network in, and there are no passwords.
+  --version       print the version
+
+"""
+
+struct Usage {
+    why: str
+}
+
+priv fn read_options(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        if name != "--port" && name != "--mail-port" && name != "--host" { fail Usage { why: "I do not know the option $name" } }
+        if i + 1 == args.len() { fail Usage { why: "$name needs a value" } }
+        let value = args[i + 1].clone()
+        if name == "--host" {
+            o.host = value
+        } else {
+            let n: Option<u64> = try std.num.parse_u64(value)
+            let port = n ?? 0
+            if port == 0 || port > 65535 { fail Usage { why: "$name needs a number from 1 to 65535" } }
+            if name == "--port" { o.port = port.to_u16() } else { o.mail_port = port.to_u16() }
+        }
+        i += 2
+    }
+    o
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let args = std.os.args()
+    if args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out(HELP)?
+        return 0
+    }
+    if args.contains("--version") {
+        std.sys.Stdio.write_out("bodydouble $VERSION\n")?
+        return 0
+    }
+    try {
+        serve(read_options(args)?, started)?
+        0
+    } catch {
+        Usage { why } => {
+            std.sys.Stdio.eprintln("bodydouble: $why. Try --help.")
+            2
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bodydouble: --host needs an IP address, such as 0.0.0.0")
+            2
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("bodydouble: ${kind.message()}: $path")
+            std.sys.Stdio.eprintln("If the port is taken, choose others with --port and --mail-port.")
+            1
+        }
+    }
+}

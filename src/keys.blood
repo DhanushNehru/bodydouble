@@ -1,0 +1,1059 @@
+// Redis data commands. Each one reads its arguments, changes a keyspace and writes one reply.
+
+namespace bodydouble
+
+const WRONG_TYPE: str = "WRONGTYPE Operation against a key holding the wrong kind of value"
+const NOT_INT: str = "ERR value is not an integer or out of range"
+const NOT_FLOAT: str = "ERR value is not a valid float"
+const SYNTAX: str = "ERR syntax error"
+
+/// The place of `key`, after dropping it if its time is up.
+pub fn Keys.at(mut ks: Keys, key: Vec<u8>, now: i64) -> Option<u64> {
+    let .Some(i) = ks.map.index_of_opt(key) else { return .None }
+    let until = ks.map.values_view()[i].expires
+    if until != 0 && until <= now {
+        let _ = ks.map.remove(key)
+        return .None
+    }
+    .Some(i)
+}
+
+/// The kind of value at `key`, or 0 when there is none.
+priv fn kind_at(mut ks: Keys, key: Vec<u8>, now: i64) -> u8 {
+    if ks.at(key, now) is .Some(i) { ks.map.values_view()[i].kind } else { 0 }
+}
+
+/// The place of `key`, creating an empty value of `kind`. `.None` when another kind is there.
+priv fn open_key(mut ks: Keys, key: Vec<u8>, kind: u8, now: i64) -> Option<u64> {
+    ks.clock += 1
+    let stamp = ks.clock
+    if ks.at(key, now) is .Some(i) {
+        if ks.map.values_view()[i].kind != kind { return .None }
+        let all = ks.map.values_view_mut()
+        all[i].version = stamp
+        return .Some(i)
+    }
+    ks.map.insert(key.clone(), Entry { kind, version: stamp })
+    ks.map.index_of_opt(key)
+}
+
+priv fn put_text(mut ks: Keys, key: Vec<u8>, move text: Vec<u8>, expires: i64) {
+    ks.clock += 1
+    ks.map.insert(key.clone(), Entry { kind: TEXT, text, expires, version: ks.clock })
+}
+
+/// Redis has no empty lists, hashes or sets: the key goes when the last item does.
+priv fn drop_if_empty(mut ks: Keys, key: Vec<u8>) {
+    let .Some(i) = ks.map.index_of_opt(key) else { return }
+    let e = ks.map.values_view()[i]
+    if e.kind != TEXT && e.list.is_empty() && e.hash.is_empty() { let _ = ks.map.remove(key) }
+}
+
+pub fn Keys.version(mut ks: Keys, key: Vec<u8>, now: i64) -> u64 {
+    if ks.at(key, now) is .Some(i) { ks.map.values_view()[i].version } else { 0 }
+}
+
+pub fn float_of(b: [u8]) -> Option<f64> {
+    let s = text_of(b)
+    match s {
+        "inf" | "+inf" => .Some(1.0 / 0.0),
+        "-inf" => .Some(-1.0 / 0.0),
+        _ => {
+            let f: Option<f64> = try std.num.parse_f64(s)
+            f
+        }
+    }
+}
+
+/// Redis writes 5 and not 5.0.
+pub fn float_text(f: f64) -> Vec<u8> {
+    let s = "$f"
+    if s.ends_with(".0") { s = s[0..s.len() - 2].clone() }
+    std.bytes.of_str(s)
+}
+
+/// Redis glob patterns: `*`, `?`, `[a-c]`, `[^a]` and a backslash before a literal.
+pub fn glob(p: [u8], s: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while j < s.len() {
+        let next = if i < p.len() && p[i] != '*' { glob_one(p, i, s[j]) } else { 0 }
+        if i < p.len() && p[i] == '*' {
+            star = .Some(i)
+            mark = j
+            i += 1
+        } else if next > 0 {
+            i = next
+            j += 1
+        } else if star is .Some(at) {
+            i = at + 1
+            mark += 1
+            j = mark
+        } else {
+            return false
+        }
+    }
+    while i < p.len() && p[i] == '*' { i += 1 }
+    i == p.len()
+}
+
+/// Where the pattern goes on after matching `c` at `i`, or 0 when it does not match.
+priv fn glob_one(p: [u8], i: u64, c: u8) -> u64 {
+    if p[i] == '?' { return i + 1 }
+    if p[i] == '\\' && i + 1 < p.len() { return if p[i + 1] == c { i + 2 } else { 0 } }
+    if p[i] != '[' { return if p[i] == c { i + 1 } else { 0 } }
+    let k = i + 1
+    let not = k < p.len() && p[k] == '^'
+    if not { k += 1 }
+    let hit = false
+    while k < p.len() && p[k] != ']' {
+        if k + 2 < p.len() && p[k + 1] == '-' && p[k + 2] != ']' {
+            if c >= p[k] && c <= p[k + 2] { hit = true }
+            k += 3
+        } else {
+            if p[k] == c { hit = true }
+            k += 1
+        }
+    }
+    if k < p.len() && hit != not { k + 1 } else { 0 }
+}
+
+/// Turns a Redis start and stop, where -1 is the last item, into a plain range.
+priv fn span(from: i64, to: i64, len: u64) -> (u64, u64) {
+    let n = len.to_i64()
+    let a = if from < 0 { if from + n < 0 { 0 } else { from + n } } else { from }
+    let b = if to < 0 { to + n } else if to >= n { n - 1 } else { to }
+    if a > b || a >= n { (0, 0) } else { (a.to_u64(), b.to_u64() + 1) }
+}
+
+/// The fewest arguments a command needs, its own name included. 0 for one we do not know.
+pub fn arity(cmd: str) -> u64 {
+    match cmd {
+        "DBSIZE" | "FLUSHDB" => 1,
+        "GET" | "GETDEL" | "GETEX" | "MGET" | "STRLEN" | "INCR" | "DECR" | "DEL" | "UNLINK" | "EXISTS" | "TYPE"
+        | "TTL" | "PTTL" | "PERSIST" | "KEYS" | "SCAN" | "HGETALL" | "HLEN" | "HKEYS" | "HVALS" | "LPOP" | "RPOP"
+        | "LLEN" | "SMEMBERS" | "SCARD" | "SPOP" | "SINTER" | "SUNION" | "SDIFF" | "ZCARD" | "ZPOPMIN" | "ZPOPMAX"
+        | "TOUCH" => 2,
+        "SET" | "SETNX" | "GETSET" | "MSET" | "MSETNX" | "APPEND" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" | "EXPIRE"
+        | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "RENAME" | "HGET" | "HMGET" | "HDEL" | "HEXISTS" | "HSCAN" | "LPUSH"
+        | "RPUSH" | "LPUSHX" | "RPUSHX" | "LINDEX" | "RPOPLPUSH" | "SADD" | "SREM" | "SISMEMBER" | "SMISMEMBER"
+        | "SSCAN" | "ZREM" | "ZSCORE" | "ZRANK" | "ZREVRANK" | "ZSCAN" => 3,
+        "SETEX" | "PSETEX" | "GETRANGE" | "SETRANGE" | "HSET" | "HMSET" | "HSETNX" | "HINCRBY" | "HINCRBYFLOAT"
+        | "LRANGE" | "LSET" | "LREM" | "LTRIM" | "ZADD" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
+        | "ZREVRANGEBYSCORE" | "ZINCRBY" | "ZCOUNT" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYRANK" => 4,
+        "LMOVE" => 5,
+        _ => 0,
+    }
+}
+
+/// Runs one data command. The caller has checked `arity`.
+pub fn run_data(mut ks: Keys, mut t: std.bytes.Bytes, resp3: bool, cmd: str, a: Vec<Vec<u8>>, now: i64) {
+    match cmd {
+        "GET" | "GETDEL" | "GETEX" | "GETSET" | "MGET" | "MSET" | "MSETNX" | "SET" | "SETNX" | "SETEX" | "PSETEX"
+        | "APPEND" | "STRLEN" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" | "GETRANGE" | "SETRANGE" => {
+            run_text(mut ks, mut t, resp3, cmd, a, now)
+        }
+        "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LLEN" | "LRANGE" | "LINDEX" | "LSET" | "LREM"
+        | "LTRIM" | "LMOVE" | "RPOPLPUSH" => run_list(mut ks, mut t, resp3, cmd, a, now),
+        _ => {
+            if cmd.starts_with("H") { run_hash(mut ks, mut t, resp3, cmd, a, now) }
+            else if cmd.starts_with("Z") { run_zset(mut ks, mut t, resp3, cmd, a, now) }
+            else if cmd.starts_with("S") && cmd != "SCAN" { run_set(mut ks, mut t, resp3, cmd, a, now) }
+            else { run_generic(mut ks, mut t, cmd, a, now) }
+        }
+    }
+}
+
+priv fn run_generic(mut ks: Keys, mut t: std.bytes.Bytes, cmd: str, a: Vec<Vec<u8>>, now: i64) {
+    match cmd {
+        "DBSIZE" => {
+            ks.sweep(now)
+            r_len(mut t, ks.map.len())
+        }
+        "FLUSHDB" => {
+            ks.clock += 1
+            ks.map.clear()
+            r_ok(mut t)
+        }
+        "DEL" | "UNLINK" => {
+            let n: i64 = 0
+            for i in 1..a.len() {
+                if ks.at(a[i], now) is .Some(_) {
+                    let _ = ks.map.remove(a[i])
+                    n += 1
+                }
+            }
+            r_int(mut t, n)
+        }
+        "EXISTS" | "TOUCH" => {
+            let n: i64 = 0
+            for i in 1..a.len() {
+                if ks.at(a[i], now) is .Some(_) { n += 1 }
+            }
+            r_int(mut t, n)
+        }
+        "TYPE" => r_line(mut t, '+', kind_name(kind_at(mut ks, a[1], now))),
+        "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => {
+            let .Some(n) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            let .Some(until) = deadline(n, !cmd.starts_with("P"), cmd.ends_with("AT"), now) else {
+                return r_err(mut t, "ERR invalid expire time in '${cmd}' command")
+            }
+            let .Some(i) = ks.at(a[1], now) else { return r_int(mut t, 0) }
+            if a.len() > 3 {
+                let old = ks.map.values_view()[i].expires
+                let ok = match upper(a[3]) {
+                    "NX" => old == 0,
+                    "XX" => old != 0,
+                    "GT" => old != 0 && until > old,
+                    "LT" => old == 0 || until < old,
+                    _ => return r_err(mut t, "ERR Unsupported option"),
+                }
+                if !ok { return r_int(mut t, 0) }
+            }
+            ks.clock += 1
+            let stamp = ks.clock
+            if until <= now {
+                let _ = ks.map.remove(a[1])
+            } else {
+                let all = ks.map.values_view_mut()
+                all[i].expires = until
+                all[i].version = stamp
+            }
+            r_int(mut t, 1)
+        }
+        "TTL" | "PTTL" => {
+            let .Some(i) = ks.at(a[1], now) else { return r_int(mut t, -2) }
+            let until = ks.map.values_view()[i].expires
+            if until == 0 { r_int(mut t, -1) }
+            else if cmd == "PTTL" { r_int(mut t, until - now) }
+            else { r_int(mut t, (until - now + 500) / 1000) }
+        }
+        "PERSIST" => {
+            let .Some(i) = ks.at(a[1], now) else { return r_int(mut t, 0) }
+            let had = ks.map.values_view()[i].expires != 0
+            let all = ks.map.values_view_mut()
+            all[i].expires = 0
+            r_int(mut t, if had { 1 } else { 0 })
+        }
+        "RENAME" => {
+            let .Some(i) = ks.at(a[1], now) else { return r_err(mut t, "ERR no such key") }
+            let e = ks.map.values_view()[i].clone()
+            let _ = ks.map.remove(a[1])
+            ks.clock += 1
+            e.version = ks.clock
+            ks.map.insert(a[2].clone(), e)
+            r_ok(mut t)
+        }
+        "KEYS" => {
+            ks.sweep(now)
+            let found = matching(ks.map.keys_view(), a[1])
+            r_array(mut t, found.len())
+            for k in found { r_bulk(mut t, k) }
+        }
+        "SCAN" => {
+            ks.sweep(now)
+            let pattern: Vec<u8> = b"*"
+            let kind = ""
+            let i: u64 = 2
+            while i + 1 < a.len() {
+                match upper(a[i]) {
+                    "MATCH" => { pattern = a[i + 1].clone() }
+                    "TYPE" => { kind = text_of(a[i + 1]) }
+                    "COUNT" => {}
+                    _ => return r_err(mut t, SYNTAX),
+                }
+                i += 2
+            }
+            let found: Vec<Vec<u8>> = []
+            for i in 0..ks.map.len() {
+                if !kind.is_empty() && kind_name(ks.map.values_view()[i].kind) != kind { continue }
+                if glob(pattern, ks.map.keys_view()[i]) { found.push(ks.map.keys_view()[i].clone()) }
+            }
+            r_scan(mut t, found)
+        }
+        _ => r_err(mut t, "ERR unknown command"),
+    }
+}
+
+/// Everything comes back in one page, so the next cursor is always 0.
+priv fn r_scan(mut t: std.bytes.Bytes, items: Vec<Vec<u8>>) {
+    r_array(mut t, 2)
+    r_text(mut t, "0")
+    r_array(mut t, items.len())
+    for x in items { r_bulk(mut t, x) }
+}
+
+priv fn matching(keys: [Vec<u8>], pattern: Vec<u8>) -> Vec<Vec<u8>> {
+    let found: Vec<Vec<u8>> = []
+    for k in keys {
+        if glob(pattern, k) { found.push(k.clone()) }
+    }
+    found
+}
+
+/// Drops every key whose time is up.
+pub fn Keys.sweep(mut ks: Keys, now: i64) {
+    let due = false
+    for e in ks.map.values_view() {
+        if e.expires != 0 && e.expires <= now { due = true }
+    }
+    if due { ks.map.retain { _, e => e.expires == 0 || e.expires > now } }
+}
+
+pub fn kind_name(kind: u8) -> str {
+    match kind {
+        1 => "string",
+        2 => "list",
+        3 => "hash",
+        4 => "set",
+        5 => "zset",
+        _ => "none",
+    }
+}
+
+/// A time to live as unix milliseconds. `.None` when it does not fit.
+priv fn deadline(n: i64, seconds: bool, absolute: bool, now: i64) -> Option<i64> {
+    if n > 9_000_000_000_000 || n < -9_000_000_000_000 { return .None }
+    let ms = if seconds { n * 1000 } else { n }
+    .Some(if absolute { ms } else { now + ms })
+}
+
+priv fn run_text(mut ks: Keys, mut t: std.bytes.Bytes, resp3: bool, cmd: str, a: Vec<Vec<u8>>, now: i64) {
+    match cmd {
+        "MGET" => {
+            r_array(mut t, a.len() - 1)
+            for i in 1..a.len() {
+                if ks.at(a[i], now) is .Some(at) && ks.map.values_view()[at].kind == TEXT {
+                    r_bulk(mut t, ks.map.values_view()[at].text)
+                } else {
+                    r_null(mut t, resp3)
+                }
+            }
+            return
+        }
+        "MSET" | "MSETNX" => {
+            if a.len() % 2 == 0 { return r_err(mut t, "ERR wrong number of arguments for 'mset' command") }
+            let i: u64 = 1
+            if cmd == "MSETNX" {
+                while i < a.len() {
+                    if ks.at(a[i], now) is .Some(_) { return r_int(mut t, 0) }
+                    i += 2
+                }
+            }
+            i = 1
+            while i < a.len() {
+                put_text(mut ks, a[i], a[i + 1].clone(), 0)
+                i += 2
+            }
+            if cmd == "MSET" { r_ok(mut t) } else { r_int(mut t, 1) }
+            return
+        }
+        "SET" => return run_set_text(mut ks, mut t, resp3, a, now),
+        "SETNX" => {
+            if ks.at(a[1], now) is .Some(_) { return r_int(mut t, 0) }
+            put_text(mut ks, a[1], a[2].clone(), 0)
+            return r_int(mut t, 1)
+        }
+        "SETEX" | "PSETEX" => {
+            let .Some(n) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            let until = deadline(n, cmd == "SETEX", false, now) ?? 0
+            if n <= 0 || until == 0 { return r_err(mut t, "ERR invalid expire time in command") }
+            put_text(mut ks, a[1], a[3].clone(), until)
+            return r_ok(mut t)
+        }
+        _ => {}
+    }
+    // The rest work on one string that may already be there.
+    let key = a[1].clone()
+    let kind = kind_at(mut ks, key, now)
+    if kind != 0 && kind != TEXT { return r_err(mut t, WRONG_TYPE) }
+    let old: Vec<u8> = []
+    let until: i64 = 0
+    if ks.at(key, now) is .Some(i) {
+        old = ks.map.values_view()[i].text.clone()
+        until = ks.map.values_view()[i].expires
+    }
+    match cmd {
+        "GET" => { if kind == 0 { r_null(mut t, resp3) } else { r_bulk(mut t, old) } }
+        "GETDEL" => {
+            if kind == 0 { return r_null(mut t, resp3) }
+            let _ = ks.map.remove(key)
+            r_bulk(mut t, old)
+        }
+        "GETSET" => {
+            put_text(mut ks, key, a[2].clone(), 0)
+            if kind == 0 { r_null(mut t, resp3) } else { r_bulk(mut t, old) }
+        }
+        "GETEX" => {
+            if kind == 0 { return r_null(mut t, resp3) }
+            if a.len() == 3 && upper(a[2]) == "PERSIST" {
+                put_text(mut ks, key, old.clone(), 0)
+            } else if a.len() == 4 {
+                let .Some(n) = int_of(a[3]) else { return r_err(mut t, NOT_INT) }
+                let .Some(at) = expiry_option(upper(a[2]), n, now) else { return r_err(mut t, SYNTAX) }
+                put_text(mut ks, key, old.clone(), at)
+            } else if a.len() != 2 {
+                return r_err(mut t, SYNTAX)
+            }
+            r_bulk(mut t, old)
+        }
+        "STRLEN" => r_len(mut t, old.len()),
+        "APPEND" => {
+            old.push_bytes(a[2])
+            r_len(mut t, old.len())
+            put_text(mut ks, key, old, until)
+        }
+        "INCR" | "DECR" | "INCRBY" | "DECRBY" => {
+            let step: i64 = 1
+            if cmd.ends_with("BY") {
+                let .Some(n) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+                step = n
+            }
+            if cmd.starts_with("DECR") {
+                if step == std.i64.MIN { return r_err(mut t, "ERR decrement would overflow") }
+                step = - step
+            }
+            let was = if kind == 0 { Option.Some(0i64) } else { int_of(old) }
+            let .Some(n) = was else { return r_err(mut t, NOT_INT) }
+            let .Some(sum) = add(n, step) else { return r_err(mut t, "ERR increment or decrement would overflow") }
+            put_text(mut ks, key, std.bytes.of_str("$sum"), until)
+            r_int(mut t, sum)
+        }
+        "INCRBYFLOAT" => {
+            let was = if kind == 0 { Option.Some(0.0f64) } else { float_of(old) }
+            let .Some(x) = was else { return r_err(mut t, NOT_FLOAT) }
+            let .Some(y) = float_of(a[2]) else { return r_err(mut t, NOT_FLOAT) }
+            let sum = float_text(x + y)
+            r_bulk(mut t, sum)
+            put_text(mut ks, key, sum, until)
+        }
+        "GETRANGE" => {
+            let .Some(from) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            let .Some(to) = int_of(a[3]) else { return r_err(mut t, NOT_INT) }
+            let r = span(from, to, old.len())
+            r_bulk(mut t, old.view_of()[r.0..r.1])
+        }
+        "SETRANGE" => {
+            let .Some(from) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            if from < 0 || from.to_u64() + a[3].len() > MAX_BODY { return r_err(mut t, "ERR offset is out of range") }
+            let at = from.to_u64()
+            while old.len() < at + a[3].len() { old.push(0) }
+            for i in 0..a[3].len() { old[at + i] = a[3][i] }
+            r_len(mut t, old.len())
+            if !old.is_empty() { put_text(mut ks, key, old, until) }
+        }
+        _ => r_err(mut t, "ERR unknown command"),
+    }
+}
+
+priv fn add(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > std.i64.MAX - b { return .None }
+    if b < 0 && a < std.i64.MIN - b { return .None }
+    .Some(a + b)
+}
+
+priv fn expiry_option(name: str, n: i64, now: i64) -> Option<i64> {
+    if n <= 0 { return .None }
+    match name {
+        "EX" => deadline(n, true, false, now),
+        "PX" => deadline(n, false, false, now),
+        "EXAT" => deadline(n, true, true, now),
+        "PXAT" => deadline(n, false, true, now),
+        _ => .None,
+    }
+}
+
+priv fn run_set_text(mut ks: Keys, mut t: std.bytes.Bytes, resp3: bool, a: Vec<Vec<u8>>, now: i64) {
+    let until: i64 = 0
+    let only_new = false
+    let only_old = false
+    let keep = false
+    let answer = false
+    let i: u64 = 3
+    while i < a.len() {
+        match upper(a[i]) {
+            "NX" => { only_new = true }
+            "XX" => { only_old = true }
+            "KEEPTTL" => { keep = true }
+            "GET" => { answer = true }
+            _ => {
+                if i + 1 >= a.len() { return r_err(mut t, SYNTAX) }
+                let .Some(n) = int_of(a[i + 1]) else { return r_err(mut t, NOT_INT) }
+                let .Some(at) = expiry_option(upper(a[i]), n, now) else {
+                    return r_err(mut t, if n <= 0 { "ERR invalid expire time in 'set' command" } else { SYNTAX })
+                }
+                until = at
+                i += 1
+            }
+        }
+        i += 1
+    }
+    let there = ks.at(a[1], now)
+    let old: Option<Vec<u8>> = .None
+    if there is .Some(at) {
+        let e = ks.map.values_view()[at]
+        if answer && e.kind != TEXT { return r_err(mut t, WRONG_TYPE) }
+        if keep { until = e.expires }
+        if answer { old = .Some(e.text.clone()) }
+    }
+    let exists = there is .Some(_)
+    let skip = (only_new && exists) || (only_old && !exists)
+    if !skip { put_text(mut ks, a[1], a[2].clone(), until) }
+    if answer {
+        if old is .Some(v) { r_bulk(mut t, v.view_of()) } else { r_null(mut t, resp3) }
+    } else if skip {
+        r_null(mut t, resp3)
+    } else {
+        r_ok(mut t)
+    }
+}
+
+priv fn run_list(mut ks: Keys, mut t: std.bytes.Bytes, resp3: bool, cmd: str, a: Vec<Vec<u8>>, now: i64) {
+    let kind = kind_at(mut ks, a[1], now)
+    if kind != 0 && kind != LIST { return r_err(mut t, WRONG_TYPE) }
+    if cmd == "LMOVE" || cmd == "RPOPLPUSH" {
+        let from_left = cmd == "LMOVE" && upper(a[3]) == "LEFT"
+        let to_left = cmd != "LMOVE" || upper(a[4]) == "LEFT"
+        let other = kind_at(mut ks, a[2], now)
+        if other != 0 && other != LIST { return r_err(mut t, WRONG_TYPE) }
+        let .Some(x) = pop_item(mut ks, a[1], from_left, now) else { return r_null(mut t, resp3) }
+        r_bulk(mut t, x)
+        push_item(mut ks, a[2], x, to_left, now)
+        return
+    }
+    let len: u64 = if ks.at(a[1], now) is .Some(i) { ks.map.values_view()[i].list.len() } else { 0 }
+    match cmd {
+        "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" => {
+            if cmd.ends_with("X") && kind == 0 { return r_int(mut t, 0) }
+            for i in 2..a.len() { push_item(mut ks, a[1], a[i].clone(), cmd.starts_with("L"), now) }
+            r_len(mut t, len + a.len() - 2)
+        }
+        "LPOP" | "RPOP" => {
+            let left = cmd == "LPOP"
+            if a.len() == 2 {
+                if pop_item(mut ks, a[1], left, now) is .Some(x) { r_bulk(mut t, x) } else { r_null(mut t, resp3) }
+                return
+            }
+            let .Some(n) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            if n < 0 { return r_err(mut t, "ERR value is out of range, must be positive") }
+            if kind == 0 { return r_null_array(mut t, resp3) }
+            let count = if n.to_u64() < len { n.to_u64() } else { len }
+            r_array(mut t, count)
+            for _ in 0..count {
+                if pop_item(mut ks, a[1], left, now) is .Some(x) { r_bulk(mut t, x) }
+            }
+        }
+        "LLEN" => r_len(mut t, len),
+        "LRANGE" => {
+            let .Some(from) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            let .Some(to) = int_of(a[3]) else { return r_err(mut t, NOT_INT) }
+            let r = span(from, to, len)
+            r_array(mut t, r.1 - r.0)
+            if ks.at(a[1], now) is .Some(i) {
+                for k in r.0..r.1 { r_bulk(mut t, ks.map.values_view()[i].list[k]) }
+            }
+        }
+        "LINDEX" => {
+            let .Some(n) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            let at = if n < 0 { n + len.to_i64() } else { n }
+            if at < 0 || at.to_u64() >= len { return r_null(mut t, resp3) }
+            if ks.at(a[1], now) is .Some(i) { r_bulk(mut t, ks.map.values_view()[i].list[at.to_u64()]) }
+        }
+        "LSET" => {
+            let .Some(n) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            if kind == 0 { return r_err(mut t, "ERR no such key") }
+            let at = if n < 0 { n + len.to_i64() } else { n }
+            if at < 0 || at.to_u64() >= len { return r_err(mut t, "ERR index out of range") }
+            if open_key(mut ks, a[1], LIST, now) is .Some(i) {
+                let all = ks.map.values_view_mut()
+                all[i].list[at.to_u64()] = a[3].clone()
+            }
+            r_ok(mut t)
+        }
+        "LREM" => {
+            let .Some(n) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            if kind == 0 { return r_int(mut t, 0) }
+            let most = if n == 0 { len } else if n < 0 { (0 - n).to_u64() } else { n.to_u64() }
+            let gone: u64 = 0
+            if open_key(mut ks, a[1], LIST, now) is .Some(i) {
+                let all = ks.map.values_view_mut()
+                let items = std.mem.replace(mut all[i].list, [])
+                if n < 0 { items.reverse() }
+                let kept: Vec<Vec<u8>> = []
+                for x in items {
+                    if gone < most && x == a[3] { gone += 1 } else { kept.push(x.clone()) }
+                }
+                if n < 0 { kept.reverse() }
+                let all = ks.map.values_view_mut()
+                all[i].list = kept
+            }
+            drop_if_empty(mut ks, a[1])
+            r_len(mut t, gone)
+        }
+        "LTRIM" => {
+            let .Some(from) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            let .Some(to) = int_of(a[3]) else { return r_err(mut t, NOT_INT) }
+            if kind == LIST && open_key(mut ks, a[1], LIST, now) is .Some(i) {
+                let r = span(from, to, len)
+                let kept = ks.map.values_view()[i].list.slice(r.0, r.1)
+                let all = ks.map.values_view_mut()
+                all[i].list = kept
+                drop_if_empty(mut ks, a[1])
+            }
+            r_ok(mut t)
+        }
+        _ => r_err(mut t, "ERR unknown command"),
+    }
+}
+
+priv fn push_item(mut ks: Keys, key: Vec<u8>, move x: Vec<u8>, left: bool, now: i64) {
+    let .Some(i) = open_key(mut ks, key, LIST, now) else { return }
+    let all = ks.map.values_view_mut()
+    if left {
+        let _ = try all[i].list.insert(0, x)
+    } else {
+        all[i].list.push(x)
+    }
+}
+
+/// Takes one item off a list. `.None` when the list is missing.
+pub fn pop_item(mut ks: Keys, key: Vec<u8>, left: bool, now: i64) -> Option<Vec<u8>> {
+    if kind_at(mut ks, key, now) != LIST { return .None }
+    let .Some(i) = open_key(mut ks, key, LIST, now) else { return .None }
+    let all = ks.map.values_view_mut()
+    let out: Option<Vec<u8>> = if left { all[i].list.try_remove(0) } else { all[i].list.try_pop() }
+    drop_if_empty(mut ks, key)
+    out
+}
+
+priv fn run_hash(mut ks: Keys, mut t: std.bytes.Bytes, resp3: bool, cmd: str, a: Vec<Vec<u8>>, now: i64) {
+    let kind = kind_at(mut ks, a[1], now)
+    if kind != 0 && kind != HASH { return r_err(mut t, WRONG_TYPE) }
+    let writes = cmd == "HSET" || cmd == "HMSET" || cmd == "HSETNX" || cmd == "HINCRBY" || cmd == "HINCRBYFLOAT"
+    if writes {
+        if (cmd == "HSET" || cmd == "HMSET") && a.len() % 2 == 1 {
+            return r_err(mut t, "ERR wrong number of arguments for 'hset' command")
+        }
+        // Read the old number first, so that a bad one leaves nothing behind.
+        let field = a[2].clone()
+        let old: Option<Vec<u8>> = if ks.at(a[1], now) is .Some(i) { ks.map.values_view()[i].hash.get_cloned(field) } else { .None }
+        let fresh: Vec<u8> = []
+        if cmd == "HINCRBY" {
+            let was = if old is .Some(v) { int_of(v) } else { Option.Some(0i64) }
+            let .Some(n) = was else { return r_err(mut t, "ERR hash value is not an integer") }
+            let .Some(step) = int_of(a[3]) else { return r_err(mut t, NOT_INT) }
+            let .Some(sum) = add(n, step) else { return r_err(mut t, "ERR increment or decrement would overflow") }
+            fresh = std.bytes.of_str("$sum")
+            r_int(mut t, sum)
+        } else if cmd == "HINCRBYFLOAT" {
+            let was = if old is .Some(v) { float_of(v) } else { Option.Some(0.0f64) }
+            let .Some(x) = was else { return r_err(mut t, "ERR hash value is not a float") }
+            let .Some(y) = float_of(a[3]) else { return r_err(mut t, NOT_FLOAT) }
+            fresh = float_text(x + y)
+            r_bulk(mut t, fresh)
+        } else if cmd == "HSETNX" {
+            if old is .Some(_) { return r_int(mut t, 0) }
+            fresh = a[3].clone()
+            r_int(mut t, 1)
+        }
+        let .Some(i) = open_key(mut ks, a[1], HASH, now) else { return }
+        if cmd != "HSET" && cmd != "HMSET" {
+            let all = ks.map.values_view_mut()
+            all[i].hash.insert(field, fresh)
+            return
+        }
+        let before = ks.map.values_view()[i].hash.len()
+        let k: u64 = 2
+        while k < a.len() {
+            let all = ks.map.values_view_mut()
+            all[i].hash.insert(a[k].clone(), a[k + 1].clone())
+            k += 2
+        }
+        if cmd == "HMSET" { r_ok(mut t) } else { r_len(mut t, ks.map.values_view()[i].hash.len() - before) }
+        return
+    }
+    if cmd == "HDEL" {
+        let n: i64 = 0
+        if kind == HASH && open_key(mut ks, a[1], HASH, now) is .Some(i) {
+            for k in 2..a.len() {
+                let all = ks.map.values_view_mut()
+                if all[i].hash.shift_remove(a[k]) is .Some(_) { n += 1 }
+            }
+            drop_if_empty(mut ks, a[1])
+        }
+        return r_int(mut t, n)
+    }
+    let h: Map<Vec<u8>, Vec<u8>> = if ks.at(a[1], now) is .Some(i) { ks.map.values_view()[i].hash.clone() } else { Map.new() }
+    match cmd {
+        "HGET" => { if h.get_view(a[2]) is .Some(v) { r_bulk(mut t, v.view_of()) } else { r_null(mut t, resp3) } }
+        "HMGET" => {
+            r_array(mut t, a.len() - 2)
+            for i in 2..a.len() {
+                if h.get_view(a[i]) is .Some(v) { r_bulk(mut t, v.view_of()) } else { r_null(mut t, resp3) }
+            }
+        }
+        "HGETALL" => {
+            r_map(mut t, resp3, h.len())
+            for i in 0..h.len() {
+                r_bulk(mut t, h.keys_view()[i])
+                r_bulk(mut t, h.values_view()[i])
+            }
+        }
+        "HLEN" => r_len(mut t, h.len()),
+        "HEXISTS" => r_int(mut t, if h.contains(a[2]) { 1 } else { 0 }),
+        "HKEYS" => {
+            r_array(mut t, h.len())
+            for k in h.keys_view() { r_bulk(mut t, k) }
+        }
+        "HVALS" => {
+            r_array(mut t, h.len())
+            for v in h.values_view() { r_bulk(mut t, v) }
+        }
+        "HSCAN" => {
+            let pattern = scan_pattern(a)
+            let out: Vec<Vec<u8>> = []
+            for i in 0..h.len() {
+                if glob(pattern, h.keys_view()[i]) {
+                    out.push(h.keys_view()[i].clone())
+                    out.push(h.values_view()[i].clone())
+                }
+            }
+            r_scan(mut t, out)
+        }
+        _ => r_err(mut t, "ERR unknown command '${cmd}'"),
+    }
+}
+
+priv fn scan_pattern(a: Vec<Vec<u8>>) -> Vec<u8> {
+    let i: u64 = 3
+    while i + 1 < a.len() {
+        if upper(a[i]) == "MATCH" { return a[i + 1].clone() }
+        i += 1
+    }
+    b"*"
+}
+
+/// The members of a set. `.None` when the key holds something else.
+priv fn members(mut ks: Keys, key: Vec<u8>, now: i64) -> Option<Map<Vec<u8>, Vec<u8>>> {
+    let .Some(i) = ks.at(key, now) else { return .Some(Map.new()) }
+    if ks.map.values_view()[i].kind != SET { return .None }
+    .Some(ks.map.values_view()[i].hash.clone())
+}
+
+priv fn run_set(mut ks: Keys, mut t: std.bytes.Bytes, resp3: bool, cmd: str, a: Vec<Vec<u8>>, now: i64) {
+    let .Some(m) = members(mut ks, a[1], now) else { return r_err(mut t, WRONG_TYPE) }
+    match cmd {
+        "SADD" => {
+            let .Some(i) = open_key(mut ks, a[1], SET, now) else { return }
+            let all = ks.map.values_view_mut()
+            for k in 2..a.len() { all[i].hash.insert(a[k].clone(), []) }
+            r_len(mut t, ks.map.values_view()[i].hash.len() - m.len())
+        }
+        "SREM" => {
+            let n: i64 = 0
+            if !m.is_empty() && open_key(mut ks, a[1], SET, now) is .Some(i) {
+                for k in 2..a.len() {
+                    let all = ks.map.values_view_mut()
+                    if all[i].hash.shift_remove(a[k]) is .Some(_) { n += 1 }
+                }
+                drop_if_empty(mut ks, a[1])
+            }
+            r_int(mut t, n)
+        }
+        "SMEMBERS" => {
+            r_set(mut t, resp3, m.len())
+            for k in m.keys_view() { r_bulk(mut t, k) }
+        }
+        "SISMEMBER" => r_int(mut t, if m.contains(a[2]) { 1 } else { 0 }),
+        "SMISMEMBER" => {
+            r_array(mut t, a.len() - 2)
+            for i in 2..a.len() { r_int(mut t, if m.contains(a[i]) { 1 } else { 0 }) }
+        }
+        "SCARD" => r_len(mut t, m.len()),
+        "SPOP" => {
+            if a.len() > 2 { return r_err(mut t, "ERR SPOP with a count is not supported") }
+            if m.is_empty() { return r_null(mut t, resp3) }
+            let first = m.keys_view()[0].clone()
+            if open_key(mut ks, a[1], SET, now) is .Some(i) {
+                let all = ks.map.values_view_mut()
+                let _ = all[i].hash.shift_remove(first)
+            }
+            drop_if_empty(mut ks, a[1])
+            r_bulk(mut t, first)
+        }
+        "SINTER" | "SUNION" | "SDIFF" => {
+            let out = m.clone()
+            for i in 2..a.len() {
+                let .Some(other) = members(mut ks, a[i], now) else { return r_err(mut t, WRONG_TYPE) }
+                match cmd {
+                    "SINTER" => out.retain { k, _ => other.contains(k) },
+                    "SDIFF" => out.retain { k, _ => !other.contains(k) },
+                    _ => { for k in other.keys_view() { out.insert(k.clone(), []) } }
+                }
+            }
+            r_set(mut t, resp3, out.len())
+            for k in out.keys_view() { r_bulk(mut t, k) }
+        }
+        "SSCAN" => {
+            let found = matching(m.keys_view(), scan_pattern(a))
+            r_scan(mut t, found)
+        }
+        _ => r_err(mut t, "ERR unknown command '${cmd}'"),
+    }
+}
+
+pub struct Scored {
+    pub score: f64
+    pub text: Vec<u8>
+    pub member: Vec<u8>
+}
+
+/// A sorted set in order: by score, then by member.
+priv fn in_order(h: Map<Vec<u8>, Vec<u8>>) -> Vec<Scored> {
+    let out: Vec<Scored> = []
+    for i in 0..h.len() {
+        let text = h.values_view()[i].clone()
+        out.push(Scored { score: float_of(text) ?? 0.0, text, member: h.keys_view()[i].clone() })
+    }
+    out.sort_by { a, b =>
+        if a.score < b.score { Ordering.Less }
+        else if a.score > b.score { Ordering.Greater }
+        else { std.bytes.cmp(a.member, b.member) }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Bound {
+    value: f64
+    open: bool
+}
+
+/// A score limit such as `5`, `(5` or `+inf`.
+priv fn bound(b: [u8]) -> Option<Bound> {
+    if b.len() == 0 { return .None }
+    let open = b[0] == '('
+    let .Some(value) = float_of(if open { b[1..] } else { b }) else { return .None }
+    .Some(Bound { value, open })
+}
+
+priv fn within(score: f64, lo: Bound, hi: Bound) -> bool {
+    let above = if lo.open { score > lo.value } else { score >= lo.value }
+    let below = if hi.open { score < hi.value } else { score <= hi.value }
+    above && below
+}
+
+priv fn r_scored(mut t: std.bytes.Bytes, resp3: bool, items: Vec<Scored>, with_scores: bool) {
+    r_array(mut t, if with_scores && !resp3 { items.len() * 2 } else { items.len() })
+    for x in items {
+        if with_scores && resp3 { r_array(mut t, 2) }
+        r_bulk(mut t, x.member)
+        if with_scores { r_double(mut t, resp3, x.text) }
+    }
+}
+
+priv fn run_zset(mut ks: Keys, mut t: std.bytes.Bytes, resp3: bool, cmd: str, a: Vec<Vec<u8>>, now: i64) {
+    let kind = kind_at(mut ks, a[1], now)
+    if kind != 0 && kind != ZSET { return r_err(mut t, WRONG_TYPE) }
+    match cmd {
+        "ZADD" => return zadd(mut ks, mut t, resp3, a, now),
+        "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" => return zrange(mut ks, mut t, resp3, cmd, a, now),
+        _ => {}
+    }
+    let h: Map<Vec<u8>, Vec<u8>> = if ks.at(a[1], now) is .Some(i) { ks.map.values_view()[i].hash.clone() } else { Map.new() }
+    let gone: Vec<Vec<u8>> = []
+    match cmd {
+        "ZCARD" => return r_len(mut t, h.len()),
+        "ZSCORE" => {
+            if h.get_view(a[2]) is .Some(v) { r_double(mut t, resp3, v.view_of()) } else { r_null(mut t, resp3) }
+            return
+        }
+        "ZINCRBY" => {
+            let .Some(step) = float_of(a[2]) else { return r_err(mut t, NOT_FLOAT) }
+            let was: f64 = if h.get_view(a[3]) is .Some(v) { float_of(v.view_of()) ?? 0.0 } else { 0.0 }
+            let sum = float_text(was + step)
+            r_double(mut t, resp3, sum)
+            if open_key(mut ks, a[1], ZSET, now) is .Some(i) {
+                let all = ks.map.values_view_mut()
+                all[i].hash.insert(a[3].clone(), sum)
+            }
+            return
+        }
+        "ZRANK" | "ZREVRANK" => {
+            let items = in_order(h)
+            for i in 0..items.len() {
+                if items[i].member == a[2] {
+                    return r_len(mut t, if cmd == "ZRANK" { i } else { items.len() - 1 - i })
+                }
+            }
+            return r_null(mut t, resp3)
+        }
+        "ZCOUNT" | "ZREMRANGEBYSCORE" => {
+            let .Some(lo) = bound(a[2]) else { return r_err(mut t, "ERR min or max is not a float") }
+            let .Some(hi) = bound(a[3]) else { return r_err(mut t, "ERR min or max is not a float") }
+            for x in in_order(h) {
+                if within(x.score, lo, hi) { gone.push(x.member.clone()) }
+            }
+            if cmd == "ZCOUNT" { return r_len(mut t, gone.len()) }
+        }
+        "ZREMRANGEBYRANK" => {
+            let .Some(from) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+            let .Some(to) = int_of(a[3]) else { return r_err(mut t, NOT_INT) }
+            let items = in_order(h)
+            let r = span(from, to, items.len())
+            for i in r.0..r.1 { gone.push(items[i].member.clone()) }
+        }
+        "ZREM" => {
+            for i in 2..a.len() {
+                if h.contains(a[i]) && !gone.contains(a[i]) { gone.push(a[i].clone()) }
+            }
+        }
+        "ZPOPMIN" | "ZPOPMAX" => {
+            let n: i64 = 1
+            if a.len() > 2 {
+                let .Some(x) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+                n = x
+            }
+            let items = in_order(h)
+            if cmd == "ZPOPMAX" { items.reverse() }
+            if n < 0 { n = 0 }
+            if n.to_u64() < items.len() { items.truncate(n.to_u64()) }
+            for x in items { gone.push(x.member.clone()) }
+            if resp3 && a.len() == 2 {
+                r_array(mut t, items.len() * 2)
+                for x in items {
+                    r_bulk(mut t, x.member)
+                    r_double(mut t, true, x.text)
+                }
+            } else {
+                r_scored(mut t, resp3, items, true)
+            }
+        }
+        "ZSCAN" => {
+            let pattern = scan_pattern(a)
+            let out: Vec<Vec<u8>> = []
+            for x in in_order(h) {
+                if glob(pattern, x.member) {
+                    out.push(x.member.clone())
+                    out.push(x.text.clone())
+                }
+            }
+            return r_scan(mut t, out)
+        }
+        _ => return r_err(mut t, "ERR unknown command '${cmd}'"),
+    }
+    if !gone.is_empty() && open_key(mut ks, a[1], ZSET, now) is .Some(i) {
+        let all = ks.map.values_view_mut()
+        for k in gone { let _ = all[i].hash.remove(k) }
+        drop_if_empty(mut ks, a[1])
+    }
+    if cmd.starts_with("ZREM") { r_len(mut t, gone.len()) }
+}
+
+priv fn zadd(mut ks: Keys, mut t: std.bytes.Bytes, resp3: bool, a: Vec<Vec<u8>>, now: i64) {
+    let only_new = false
+    let only_old = false
+    let greater = false
+    let less = false
+    let changed = false
+    let incr = false
+    let i: u64 = 2
+    while i < a.len() {
+        match upper(a[i]) {
+            "NX" => { only_new = true }
+            "XX" => { only_old = true }
+            "GT" => { greater = true }
+            "LT" => { less = true }
+            "CH" => { changed = true }
+            "INCR" => { incr = true }
+            _ => break,
+        }
+        i += 1
+    }
+    let left = a.len() - i
+    if left == 0 || left % 2 != 0 || (incr && left != 2) { return r_err(mut t, SYNTAX) }
+    let k = i
+    while k < a.len() {
+        if float_of(a[k]) is .None { return r_err(mut t, NOT_FLOAT) }
+        k += 2
+    }
+    let .Some(at) = open_key(mut ks, a[1], ZSET, now) else { return }
+    let added: i64 = 0
+    let moved: i64 = 0
+    let last: Option<Vec<u8>> = .None
+    while i < a.len() {
+        let score = float_of(a[i]) ?? 0.0
+        let member = a[i + 1].clone()
+        i += 2
+        let old: Option<Vec<u8>> = ks.map.values_view()[at].hash.get_cloned(member)
+        if old is .Some(v) {
+            let was = float_of(v) ?? 0.0
+            if incr { score += was }
+            if only_new || (greater && score <= was) || (less && score >= was) { continue }
+            if score != was { moved += 1 }
+        } else {
+            if only_old { continue }
+            added += 1
+        }
+        last = .Some(float_text(score))
+        let all = ks.map.values_view_mut()
+        all[at].hash.insert(member, float_text(score))
+    }
+    drop_if_empty(mut ks, a[1])
+    if incr {
+        if last is .Some(v) { r_double(mut t, resp3, v.view_of()) } else { r_null(mut t, resp3) }
+    } else {
+        r_int(mut t, if changed { added + moved } else { added })
+    }
+}
+
+priv fn zrange(mut ks: Keys, mut t: std.bytes.Bytes, resp3: bool, cmd: str, a: Vec<Vec<u8>>, now: i64) {
+    let by_score = cmd.ends_with("BYSCORE")
+    let reverse = cmd.starts_with("ZREV")
+    let with_scores = false
+    let skip: i64 = 0
+    let most: i64 = -1
+    let i: u64 = 4
+    while i < a.len() {
+        match upper(a[i]) {
+            "BYSCORE" => { by_score = true }
+            "REV" => { reverse = true }
+            "WITHSCORES" => { with_scores = true }
+            "LIMIT" => {
+                if i + 2 >= a.len() { return r_err(mut t, SYNTAX) }
+                let .Some(x) = int_of(a[i + 1]) else { return r_err(mut t, NOT_INT) }
+                let .Some(y) = int_of(a[i + 2]) else { return r_err(mut t, NOT_INT) }
+                skip = x
+                most = y
+                i += 2
+            }
+            _ => return r_err(mut t, SYNTAX),
+        }
+        i += 1
+    }
+    let items: Vec<Scored> = if ks.at(a[1], now) is .Some(at) { in_order(ks.map.values_view()[at].hash) } else { [] }
+    if reverse { items.reverse() }
+    if !by_score {
+        let .Some(from) = int_of(a[2]) else { return r_err(mut t, NOT_INT) }
+        let .Some(to) = int_of(a[3]) else { return r_err(mut t, NOT_INT) }
+        let r = span(from, to, items.len())
+        return r_scored(mut t, resp3, items.slice(r.0, r.1), with_scores)
+    }
+    let .Some(first) = bound(a[2]) else { return r_err(mut t, "ERR min or max is not a float") }
+    let .Some(second) = bound(a[3]) else { return r_err(mut t, "ERR min or max is not a float") }
+    let lo = if reverse { second } else { first }
+    let hi = if reverse { first } else { second }
+    let out: Vec<Scored> = []
+    for x in items {
+        if !within(x.score, lo, hi) { continue }
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        if most >= 0 && out.len() >= most.to_u64() { break }
+        out.push(x.clone())
+    }
+    r_scored(mut t, resp3, out, with_scores)
+}

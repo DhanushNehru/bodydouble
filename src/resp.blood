@@ -1,0 +1,125 @@
+// The Redis wire format: reading commands and writing replies, for RESP2 and RESP3.
+
+namespace bodydouble
+
+pub enum Parsed {
+    /// The command is not all here yet.
+    More
+    Bad(str)
+    Command { args: Vec<Vec<u8>>, used: u64 }
+}
+
+pub const MAX_BODY: u64 = 536_870_912
+const MAX_ARGS: i64 = 1_048_576
+
+/// The position of the next CRLF at or after `from`.
+pub fn line_end(b: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < b.len() {
+        if b[i] == '\r' && b[i + 1] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn int_of(b: [u8]) -> Option<i64> {
+    if b.len() == 0 || b.len() > 20 { return .None }
+    let s = std.bytes.to_str(b) ?? ""
+    if s.starts_with("+") { return .None }
+    let n: Option<i64> = try std.num.parse_i64(s)
+    n
+}
+
+pub fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+pub fn upper(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in b { out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    out.to_str() ?? ""
+}
+
+/// Reads one command that starts at `from`.
+pub fn read_command(b: [u8], from: u64) -> Parsed {
+    if from >= b.len() { return .More }
+    let .Some(end) = line_end(b, from) else {
+        return if b.len() - from > 65536 { .Bad("too big inline request") } else { .More }
+    }
+    if b[from] != '*' { return inline_command(b[from..end], end + 2 - from) }
+    let .Some(count) = int_of(b[from + 1..end]) else { return .Bad("invalid multibulk length") }
+    if count > MAX_ARGS { return .Bad("invalid multibulk length") }
+    let args: Vec<Vec<u8>> = []
+    let at = end + 2
+    let n: i64 = 0
+    while n < count {
+        if at >= b.len() { return .More }
+        if b[at] != '$' { return .Bad("expected '$$'") }
+        let .Some(e) = line_end(b, at) else {
+            return if b.len() - at > 64 { .Bad("invalid bulk length") } else { .More }
+        }
+        let .Some(size) = int_of(b[at + 1..e]) else { return .Bad("invalid bulk length") }
+        if size < 0 || size.to_u64() > MAX_BODY { return .Bad("invalid bulk length") }
+        let start = e + 2
+        let stop = start + size.to_u64()
+        if stop + 2 > b.len() { return .More }
+        let arg: Vec<u8> = []
+        arg.push_bytes(b[start..stop])
+        args.push(arg)
+        at = stop + 2
+        n += 1
+    }
+    .Command { args, used: at - from }
+}
+
+/// A command typed by hand, such as in telnet: words between spaces.
+priv fn inline_command(line: [u8], used: u64) -> Parsed {
+    let args: Vec<Vec<u8>> = []
+    let word: Vec<u8> = []
+    for c in line {
+        if c == ' ' {
+            if !word.is_empty() { args.push(std.mem.replace(mut word, [])) }
+        } else {
+            word.push(c)
+        }
+    }
+    if !word.is_empty() { args.push(word) }
+    .Command { args, used }
+}
+
+pub fn r_line(mut t: std.bytes.Bytes, kind: u8, s: str) {
+    t.push_byte(kind)
+    t.push_str(s)
+    t.push_str("\r\n")
+}
+
+pub fn r_ok(mut t: std.bytes.Bytes) { r_line(mut t, '+', "OK") }
+pub fn r_err(mut t: std.bytes.Bytes, s: str) { r_line(mut t, '-', s) }
+pub fn r_int(mut t: std.bytes.Bytes, n: i64) { r_line(mut t, ':', "$n") }
+pub fn r_len(mut t: std.bytes.Bytes, n: u64) { r_line(mut t, ':', "$n") }
+pub fn r_array(mut t: std.bytes.Bytes, n: u64) { r_line(mut t, '*', "$n") }
+
+pub fn r_map(mut t: std.bytes.Bytes, resp3: bool, pairs: u64) {
+    if resp3 { r_line(mut t, '%', "$pairs") } else { r_array(mut t, pairs * 2) }
+}
+
+pub fn r_set(mut t: std.bytes.Bytes, resp3: bool, n: u64) {
+    r_line(mut t, if resp3 { '~' } else { '*' }, "$n")
+}
+
+pub fn r_bulk(mut t: std.bytes.Bytes, b: [u8]) {
+    let n = b.len()
+    r_line(mut t, '$', "$n")
+    t.push_bytes(b)
+    t.push_str("\r\n")
+}
+
+pub fn r_text(mut t: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    r_bulk(mut t, b)
+}
+
+pub fn r_null(mut t: std.bytes.Bytes, resp3: bool) { t.push_str(if resp3 { "_\r\n" } else { "$$-1\r\n" }) }
+pub fn r_null_array(mut t: std.bytes.Bytes, resp3: bool) { t.push_str(if resp3 { "_\r\n" } else { "*-1\r\n" }) }
+
+pub fn r_double(mut t: std.bytes.Bytes, resp3: bool, score: [u8]) {
+    if resp3 { r_line(mut t, ',', text_of(score)) } else { r_bulk(mut t, score) }
+}

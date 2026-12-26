@@ -1,0 +1,10 @@
+/// Body Double: one small program that stands in for Redis, S3, a mail server and a webhook
+/// catcher while you build and test.
+Package {
+    name: "bodydouble"
+    version: "0.1.0"
+    src: "src"
+    entry: "bodydouble.main"
+    toolchain: "0.0.23"
+    caps: [.Net, .Clock, .Stdio, .Env]
+}

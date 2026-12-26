@@ -1,0 +1,181 @@
+// Reads a raw mail into what a person sees: subject, text, HTML and attachments.
+
+namespace bodydouble
+
+pub struct Attachment {
+    pub name: str
+    pub mime: str
+    pub size: u64
+}
+
+pub struct Letter {
+    pub subject: str = ""
+    pub text: str = ""
+    pub html: str = ""
+    pub files: Vec<Attachment> = []
+}
+
+const MAX_DEPTH: u64 = 8
+
+struct Part {
+    headers: Vec<Header>
+    body: Vec<u8>
+}
+
+/// Splits headers from the body, joining header lines that were folded.
+priv fn split_part(raw: [u8]) -> Part {
+    let headers: Vec<Header> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), '\n')
+        let line = text_of(raw[at..end])
+        if line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
+        at = if end < raw.len() { end + 1 } else { end }
+        if line.is_empty() { break }
+        let first = line.byte(0)
+        if (first == ' ' || first == '\t') && !headers.is_empty() {
+            let i = headers.len() - 1
+            headers[i].value = "${headers[i].value} ${line.trim()}"
+            continue
+        }
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        headers.push(Header { name: lower(std.bytes.of_str(line[0..colon])), value: line[colon + 1..].trim() })
+    }
+    let body: Vec<u8> = []
+    body.push_bytes(raw[at..])
+    Part { headers, body }
+}
+
+/// The value of `name=` in a header such as `text/plain; charset="utf-8"`.
+priv fn parameter(value: str, name: str) -> str {
+    for piece in value.split(";") {
+        let p = piece.trim()
+        let eq = p.find("=") ?? p.len()
+        if eq == p.len() || lower(std.bytes.of_str(p[0..eq])) != name { continue }
+        return p[eq + 1..].clone().replace("\"", "")
+    }
+    ""
+}
+
+/// Quoted-printable. In a header an underscore is a space.
+priv fn quoted(b: [u8], in_header: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '=' && i + 2 < b.len() {
+            if b[i + 1] == '\r' && b[i + 2] == '\n' {
+                i += 3
+                continue
+            }
+            let hi = std.enc.hex_nibble(b[i + 1])
+            let lo = std.enc.hex_nibble(b[i + 2])
+            if hi is .Some(x) {
+                if lo is .Some(y) {
+                    out.push(x * 16 + y)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(if in_header && b[i] == '_' { ' ' } else { b[i] })
+        i += 1
+    }
+    out
+}
+
+priv fn unbase64(b: [u8]) -> Vec<u8> {
+    let clean: Vec<u8> = []
+    for c in b {
+        if !std.bytes.is_space(c) { clean.push(c) }
+    }
+    let got: Option<Vec<u8>> = try std.enc.base64_decode_vec(clean, .Standard)
+    got ?? []
+}
+
+/// Bytes in the given character set as text. Latin-1 is the only one besides UTF-8.
+priv fn in_charset(b: [u8], charset: str) -> str {
+    let c = lower(std.bytes.of_str(charset))
+    if c != "iso-8859-1" && c != "latin1" && c != "windows-1252" { return text_of(b) }
+    let out = std.bytes.Bytes.new()
+    for x in b { let _ = out.push_scalar(x.to_u32()) }
+    out.to_str() ?? ""
+}
+
+/// Header words such as `=?UTF-8?B?...?=`.
+pub fn header_text(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let after_word = false
+    while at < s.len() {
+        let start = s.find_from("=?", at) ?? s.len()
+        let gap: view str = s[at..start]
+        // White space between two encoded words is not part of the text.
+        if !(after_word && start < s.len() && gap.trim().is_empty()) { out.push(gap) }
+        if start == s.len() { break }
+        let q1 = s.find_from("?", start + 2) ?? s.len()
+        let q2 = if q1 < s.len() { s.find_from("?", q1 + 1) ?? s.len() } else { s.len() }
+        let end = if q2 < s.len() { s.find_from("?=", q2 + 1) ?? s.len() } else { s.len() }
+        if end == s.len() {
+            out.push(s[start..])
+            break
+        }
+        let data = std.bytes.of_str(s[q2 + 1..end])
+        let how = upper(std.bytes.of_str(s[q1 + 1..q2]))
+        let bytes = if how == "B" { unbase64(data) } else { quoted(data, true) }
+        out.push(in_charset(bytes, s[start + 2..q1]))
+        at = end + 2
+        after_word = true
+    }
+    out
+}
+
+pub fn read_letter(raw: [u8]) -> Letter {
+    let l = Letter {}
+    let top = split_part(raw)
+    l.subject = header_text(header(top.headers, "subject") ?? "")
+    take_part(mut l, top, 0)
+    l
+}
+
+priv fn take_part(mut l: Letter, p: Part, depth: u64) {
+    let kind = header(p.headers, "content-type") ?? "text/plain"
+    let mime = lower(std.bytes.of_str(kind[0..kind.find(";") ?? kind.len()].trim()))
+    if mime.starts_with("multipart/") && depth < MAX_DEPTH {
+        let edge = std.bytes.of_str("--${parameter(kind, "boundary")}")
+        if edge.len() == 2 { return }
+        let b = p.body.view_of()
+        let at = std.bytes.find(b, 0, b.len(), edge)
+        while at < b.len() {
+            let start = at + edge.len()
+            if start + 2 <= b.len() && b[start] == '-' && b[start + 1] == '-' { break }
+            let line = std.bytes.find_byte(b, start, b.len(), '\n')
+            if line == b.len() { break }
+            let next = std.bytes.find(b, line, b.len(), edge)
+            // The line break before the next boundary belongs to the boundary.
+            let stop = next
+            if stop > line + 1 && stop < b.len() && b[stop - 1] == '\n' { stop -= 1 }
+            if stop > line + 1 && stop < b.len() && b[stop - 1] == '\r' { stop -= 1 }
+            take_part(mut l, split_part(b[line + 1..stop]), depth + 1)
+            at = next
+        }
+        return
+    }
+    let how = lower(std.bytes.of_str((header(p.headers, "content-transfer-encoding") ?? "").trim()))
+    let bytes = match how {
+        "base64" => unbase64(p.body),
+        "quoted-printable" => quoted(p.body, false),
+        _ => p.body.clone(),
+    }
+    let place = header(p.headers, "content-disposition") ?? ""
+    let attached = lower(std.bytes.of_str(place)).starts_with("attachment")
+    if mime == "text/html" && !attached && l.html.is_empty() {
+        l.html = in_charset(bytes, parameter(kind, "charset"))
+    } else if mime.starts_with("text/") && !attached && l.text.is_empty() {
+        l.text = in_charset(bytes, parameter(kind, "charset"))
+    } else {
+        let name = parameter(place, "filename")
+        if name.is_empty() { name = parameter(kind, "name") }
+        l.files.push(Attachment { name: header_text(name), mime, size: bytes.len() })
+    }
+}

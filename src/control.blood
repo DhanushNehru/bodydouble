@@ -1,0 +1,312 @@
+// The control API under `/_/`: what tests call to fork, reset and look inside a world, and what
+// the dashboard reads.
+
+namespace bodydouble
+
+const PREVIEW: u64 = 200
+const MAX_ROWS: u64 = 500
+
+priv fn json(status: u64, body: std.bytes.Bytes) -> Response {
+    let r = Response { status, body: std.bytes.Bytes.into_vec(body.clone()) }
+    r.add("Content-Type", "application/json")
+    r.add("Cache-Control", "no-store")
+    r
+}
+
+priv fn problem(status: u64, why: str) -> Response {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    std.json.push_str(mut b, why)
+    b.push_str("}\n")
+    json(status, b)
+}
+
+/// Writes `"name":` with a comma before it unless it is the first field.
+priv fn field(mut b: std.bytes.Bytes, name: str) {
+    let last: u8 = if b.is_empty() { '{' } else { b.byte(b.len() - 1) }
+    if last != '{' { b.push_byte(',') }
+    b.push_str("\"$name\":")
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, name: str, value: str) {
+    field(mut b, name)
+    std.json.push_str(mut b, value)
+}
+
+priv fn put_num(mut b: std.bytes.Bytes, name: str, n: u64) {
+    field(mut b, name)
+    b.push_u64(n)
+}
+
+priv fn put_strs(mut b: std.bytes.Bytes, name: str, items: Vec<str>) {
+    field(mut b, name)
+    b.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { b.push_byte(',') }
+        std.json.push_str(mut b, items[i])
+    }
+    b.push_byte(']')
+}
+
+priv fn preview(v: [u8]) -> str {
+    if v.len() <= PREVIEW { text_of(v) } else { "${text_of(v[0..PREVIEW])}…" }
+}
+
+priv fn count_keys(w: World) -> u64 {
+    let n: u64 = 0
+    for ks in w.dbs { n += ks.map.len() }
+    n
+}
+
+priv fn count_objects(w: World) -> u64 {
+    let n: u64 = 0
+    for b in w.buckets.values_view() { n += b.objects.len() }
+    n
+}
+
+/// Pages on other sites must not be able to drive this API from a visitor's browser.
+priv fn foreign(req: Request) -> bool {
+    let .Some(origin) = header(req.headers, "origin") else { return false }
+    let host = header(req.headers, "host") ?? ""
+    origin != "http://$host"
+}
+
+pub fn control(mut s: Store, req: Request, now: i64) -> Response {
+    if req.path == "/_" || req.path == "/_/" { return dashboard(s) }
+    if foreign(req) { return problem(403, "this API does not answer other websites") }
+    let words = req.path.split("/")
+    // words is "", "_", "worlds", NAME, ACTION, ...
+    if words[2] == "health" { return reply(200, "text/plain", "ok\n") }
+    if words[2] != "worlds" { return problem(404, "no such page") }
+    if words.len() == 3 { return if req.method == "GET" { list_worlds(s) } else { problem(405, "use GET") } }
+    let name = decoded(words[3])
+    if !valid_name(name) { return problem(400, "a world name has up to 64 letters, digits, dots, dashes and underscores") }
+    let action = if words.len() > 4 { words[4].clone() } else { "" }
+    if req.method == "POST" && action == "fork" {
+        let to = header(req.query, "to") ?? ""
+        if !valid_name(to) { return problem(400, "say where to: ?to=NAME") }
+        let .Some(from) = s.find(name) else { return problem(404, "no world called $name") }
+        s.fork(from, to)
+        return done(to)
+    }
+    if req.method == "POST" && action == "reset" {
+        let at = s.world(name)
+        s.reset(at)
+        return done(name)
+    }
+    let .Some(at) = s.find(name) else { return problem(404, "no world called $name") }
+    if req.method == "DELETE" {
+        if action == "mail" {
+            s.worlds[at].mail = []
+        } else if action == "hooks" {
+            s.worlds[at].hooks = []
+        } else if action.is_empty() {
+            s.reset(at)
+            s.worlds[at].live = false
+        } else {
+            return problem(404, "no such page")
+        }
+        return done(name)
+    }
+    if req.method != "GET" { return problem(405, "use GET, POST or DELETE") }
+    let b = std.bytes.Bytes.new()
+    match action {
+        "" => {
+            b.push_byte('{')
+            put_str(mut b, "name", name)
+            field(mut b, "keys")
+            push_keys(mut b, mut s.worlds[at], now)
+            field(mut b, "objects")
+            push_objects(mut b, s.worlds[at])
+            field(mut b, "mail")
+            push_mail(mut b, s.worlds[at])
+            field(mut b, "hooks")
+            push_hooks(mut b, s.worlds[at])
+            b.push_byte('}')
+        }
+        "keys" => push_keys(mut b, mut s.worlds[at], now),
+        "objects" => push_objects(mut b, s.worlds[at]),
+        "mail" => {
+            if words.len() > 5 {
+                for m in s.worlds[at].mail {
+                    if "${m.id}" == words[5] {
+                        let r = Response { body: m.raw.clone() }
+                        r.add("Content-Type", "text/plain; charset=utf-8")
+                        r.add("X-Content-Type-Options", "nosniff")
+                        return r
+                    }
+                }
+                return problem(404, "no such message")
+            }
+            push_mail(mut b, s.worlds[at])
+        }
+        "hooks" => push_hooks(mut b, s.worlds[at]),
+        _ => return problem(404, "no such page"),
+    }
+    b.push_byte('\n')
+    json(200, b)
+}
+
+priv fn done(world: str) -> Response {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    put_str(mut b, "world", world)
+    b.push_str("}\n")
+    json(200, b)
+}
+
+priv fn list_worlds(s: Store) -> Response {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let first = true
+    for w in s.worlds {
+        if !w.live { continue }
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_byte('{')
+        put_str(mut b, "name", w.name)
+        put_num(mut b, "keys", count_keys(w))
+        put_num(mut b, "objects", count_objects(w))
+        put_num(mut b, "mail", w.mail.len())
+        put_num(mut b, "hooks", w.hooks.len())
+        b.push_byte('}')
+    }
+    b.push_str("]\n")
+    json(200, b)
+}
+
+priv fn push_keys(mut b: std.bytes.Bytes, mut w: World, now: i64) {
+    b.push_byte('[')
+    let rows: u64 = 0
+    for db in 0..w.dbs.len() {
+        w.dbs[db].sweep(now)
+        for i in 0..w.dbs[db].map.len() {
+            if rows == MAX_ROWS { break }
+            if rows > 0 { b.push_byte(',') }
+            rows += 1
+            let e = w.dbs[db].map.values_view()[i]
+            b.push_byte('{')
+            put_num(mut b, "db", db)
+            put_str(mut b, "key", text_of(w.dbs[db].map.keys_view()[i]))
+            put_str(mut b, "type", kind_name(e.kind))
+            if e.expires > 0 { put_num(mut b, "ttl_ms", (e.expires - now).to_u64()) }
+            if e.kind == TEXT {
+                put_num(mut b, "size", e.text.len())
+                put_str(mut b, "value", preview(e.text))
+            } else if e.kind == LIST {
+                put_num(mut b, "size", e.list.len())
+                let items: Vec<str> = []
+                for x in e.list {
+                    if items.len() == 20 { break }
+                    items.push(preview(x))
+                }
+                put_strs(mut b, "value", items)
+            } else {
+                put_num(mut b, "size", e.hash.len())
+                let items: Vec<str> = []
+                for k in 0..e.hash.len() {
+                    if items.len() == 20 { break }
+                    let name = preview(e.hash.keys_view()[k])
+                    items.push(if e.kind == SET { name } else { "$name: ${preview(e.hash.values_view()[k])}" })
+                }
+                put_strs(mut b, "value", items)
+            }
+            b.push_byte('}')
+        }
+    }
+    b.push_byte(']')
+}
+
+priv fn push_objects(mut b: std.bytes.Bytes, w: World) {
+    b.push_byte('[')
+    let rows: u64 = 0
+    for i in 0..w.buckets.len() {
+        let bucket = w.buckets.values_view()[i]
+        let names = bucket.objects.keys()
+        names.sort()
+        for name in names {
+            if rows == MAX_ROWS { break }
+            let .Some(o) = bucket.objects.get_view(name) else { continue }
+            if rows > 0 { b.push_byte(',') }
+            rows += 1
+            b.push_byte('{')
+            put_str(mut b, "bucket", w.buckets.keys_view()[i])
+            put_str(mut b, "key", name)
+            put_num(mut b, "size", o.body.len())
+            put_str(mut b, "type", header(o.headers, "content-type") ?? "binary/octet-stream")
+            put_num(mut b, "at", o.modified.to_u64())
+            b.push_byte('}')
+        }
+    }
+    b.push_byte(']')
+}
+
+priv fn push_mail(mut b: std.bytes.Bytes, w: World) {
+    b.push_byte('[')
+    let from = if w.mail.len() > MAX_ROWS { w.mail.len() - MAX_ROWS } else { 0 }
+    for i in from..w.mail.len() {
+        if i > from { b.push_byte(',') }
+        let l = read_letter(w.mail[i].raw)
+        b.push_byte('{')
+        put_num(mut b, "id", w.mail[i].id)
+        put_str(mut b, "from", w.mail[i].from)
+        put_strs(mut b, "to", w.mail[i].to)
+        put_str(mut b, "subject", l.subject)
+        put_str(mut b, "text", l.text)
+        put_str(mut b, "html", l.html)
+        field(mut b, "attachments")
+        b.push_byte('[')
+        for k in 0..l.files.len() {
+            if k > 0 { b.push_byte(',') }
+            b.push_byte('{')
+            put_str(mut b, "name", l.files[k].name)
+            put_str(mut b, "type", l.files[k].mime)
+            put_num(mut b, "size", l.files[k].size)
+            b.push_byte('}')
+        }
+        b.push_byte(']')
+        put_num(mut b, "at", w.mail[i].at.to_u64())
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+priv fn push_hooks(mut b: std.bytes.Bytes, w: World) {
+    b.push_byte('[')
+    let from = if w.hooks.len() > MAX_ROWS { w.hooks.len() - MAX_ROWS } else { 0 }
+    for i in from..w.hooks.len() {
+        if i > from { b.push_byte(',') }
+        b.push_byte('{')
+        put_num(mut b, "id", w.hooks[i].id)
+        put_str(mut b, "method", w.hooks[i].method)
+        put_str(mut b, "path", w.hooks[i].path)
+        field(mut b, "headers")
+        b.push_byte('{')
+        for h in w.hooks[i].headers { put_str(mut b, h.name.replace("\"", "").replace("\\", ""), h.value) }
+        b.push_byte('}')
+        put_str(mut b, "body", text_of(w.hooks[i].body))
+        put_num(mut b, "at", w.hooks[i].at.to_u64())
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+/// Any request to `/_/hook/WORLD/...` is kept for you to look at, and answered with 200.
+pub fn take_hook(mut s: Store, req: Request, now: i64) -> Response {
+    let words = req.path.split("/")
+    let name = decoded(words[3])
+    if !valid_name(name) { return problem(400, "use /_/hook/WORLD/anything") }
+    let at = s.world(name)
+    let start = "/_/hook/".len() + words[3].len()
+    let path = if start < req.path.len() { req.path[start..].clone() } else { "/" }
+    for i in 0..req.query.len() {
+        path.push(if i == 0 { "?" } else { "&" })
+        path.push("${req.query[i].name}=${req.query[i].value}")
+    }
+    let id = s.worlds[at].take_id()
+    s.worlds[at].hooks.push(Hook { id, method: req.method.clone(), path, headers: req.headers.clone(), body: req.body.clone(), at: now })
+    let r = reply(200, "text/plain", "ok\n")
+    r.add("Access-Control-Allow-Origin", "*")
+    r.add("Access-Control-Allow-Headers", header(req.headers, "access-control-request-headers") ?? "*")
+    r
+}

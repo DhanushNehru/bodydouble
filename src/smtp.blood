@@ -1,0 +1,164 @@
+// The mail server. It accepts every message, delivers none, and keeps them for you to read.
+
+namespace bodydouble
+
+pub struct Envelope {
+    pub from: str = ""
+    pub to: Vec<str> = []
+    pub in_data: bool = false
+    /// 1: a PLAIN login comes next. 2: a LOGIN user name. 3: a LOGIN password.
+    pub login: u8 = 0
+}
+
+pub fn greet(mut c: Conn) {
+    c.kind = Kind.Smtp
+    c.tx.push_str("220 bodydouble ready\r\n")
+}
+
+priv fn say(mut c: Conn, line: str) {
+    c.tx.push_str(line)
+    c.tx.push_str("\r\n")
+}
+
+priv fn feed_smtp(mut s: Store, mut c: Conn, now: i64) {
+    while !c.closing {
+        if c.mail.in_data {
+            let .Some(size) = data_end(c.rx.view_of()) else {
+                if c.rx.len() > MAX_BODY {
+                    say(mut c, "552 message too large")
+                    c.closing = true
+                }
+                return
+            }
+            let raw = unstuffed(c.rx.view_of()[0..size])
+            c.rx.consume(size + 3)
+            c.mail.in_data = false
+            let id = s.worlds[c.world].take_id()
+            let done = std.mem.replace(mut c.mail, Envelope {})
+            s.worlds[c.world].mail.push(Mail { id, from: done.from.clone(), to: done.to.clone(), at: now, raw })
+            say(mut c, "250 OK message $id")
+            continue
+        }
+        let .Some(end) = line_end(c.rx.view_of(), 0) else {
+            if c.rx.len() > 65536 { c.closing = true }
+            return
+        }
+        let line = text_of(c.rx.view_of()[0..end])
+        c.rx.consume(end + 2)
+        smtp_line(mut s, mut c, line)
+    }
+}
+
+/// The length of the message, its last line break included, once the closing dot is here.
+priv fn data_end(b: [u8]) -> Option<u64> {
+    if b.starts_with(b".\r\n") { return .Some(0) }
+    let end = std.bytes.find(b, 0, b.len(), b"\r\n.\r\n")
+    if end == b.len() { .None } else { .Some(end + 2) }
+}
+
+/// A line that starts with a dot is sent with one more, which has to go.
+priv fn unstuffed(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let fresh = true
+    for c in b {
+        if !(fresh && c == '.') { out.push(c) }
+        fresh = c == '\n'
+    }
+    out
+}
+
+/// The address in `MAIL FROM:<ann@example.com> SIZE=12`.
+priv fn address(line: str) -> str {
+    let a = line.find("<") ?? line.len()
+    let b = line.find(">") ?? line.len()
+    if a < b && b < line.len() { return line[a + 1..b].clone() }
+    let colon = line.find(":") ?? line.len()
+    if colon < line.len() { line[colon + 1..].trim() } else { "" }
+}
+
+priv fn from_base64(s: str) -> str {
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard)
+    if bytes is .Some(b) { text_of(b) } else { "" }
+}
+
+priv fn smtp_login(mut s: Store, mut c: Conn, user: str) {
+    c.mail.login = 0
+    if !valid_name(user) { return say(mut c, "535 the user name picks a world: letters, digits, dots, dashes, underscores") }
+    c.world = s.world(user)
+    say(mut c, "235 welcome to $user")
+}
+
+/// PLAIN sends an identity, the user and the password, with zero bytes between them.
+priv fn plain_user(text: str) -> str {
+    let parts = text.split("\0")
+    if parts.len() == 3 { parts[1].clone() } else { "" }
+}
+
+priv fn smtp_line(mut s: Store, mut c: Conn, line: str) {
+    match c.mail.login {
+        1 => return smtp_login(mut s, mut c, plain_user(from_base64(line.trim()))),
+        2 => {
+            c.mail.from = from_base64(line.trim())
+            c.mail.login = 3
+            return say(mut c, "334 UGFzc3dvcmQ6")
+        }
+        3 => {
+            let user = std.mem.replace(mut c.mail.from, "")
+            return smtp_login(mut s, mut c, user)
+        }
+        _ => {}
+    }
+    let words = line.trim().split(" ")
+    match upper(std.bytes.of_str(words[0])) {
+        "EHLO" => {
+            say(mut c, "250-bodydouble")
+            say(mut c, "250-SIZE $MAX_BODY")
+            say(mut c, "250-8BITMIME")
+            say(mut c, "250-SMTPUTF8")
+            say(mut c, "250 AUTH PLAIN LOGIN")
+        }
+        "HELO" => say(mut c, "250 bodydouble"),
+        "AUTH" => {
+            let how = if words.len() > 1 { upper(std.bytes.of_str(words[1])) } else { "" }
+            if how == "PLAIN" && words.len() > 2 {
+                smtp_login(mut s, mut c, plain_user(from_base64(words[2])))
+            } else if how == "PLAIN" {
+                c.mail.login = 1
+                say(mut c, "334 ")
+            } else if how == "LOGIN" && words.len() > 2 {
+                c.mail.from = from_base64(words[2])
+                c.mail.login = 3
+                say(mut c, "334 UGFzc3dvcmQ6")
+            } else if how == "LOGIN" {
+                c.mail.login = 2
+                say(mut c, "334 VXNlcm5hbWU6")
+            } else {
+                say(mut c, "504 use PLAIN or LOGIN")
+            }
+        }
+        "MAIL" => {
+            c.mail = Envelope { from: address(line) }
+            say(mut c, "250 OK")
+        }
+        "RCPT" => {
+            c.mail.to.push(address(line))
+            say(mut c, "250 OK")
+        }
+        "DATA" => {
+            if c.mail.to.is_empty() { return say(mut c, "503 say who it is for first") }
+            c.mail.in_data = true
+            say(mut c, "354 go ahead, end with a dot on its own line")
+        }
+        "RSET" => {
+            c.mail = Envelope {}
+            say(mut c, "250 OK")
+        }
+        "NOOP" => say(mut c, "250 OK"),
+        "VRFY" => say(mut c, "252 send it and see"),
+        "QUIT" => {
+            say(mut c, "221 bye")
+            c.closing = true
+        }
+        _ => say(mut c, "502 command not known"),
+    }
+}
