@@ -2,6 +2,8 @@
 
 # Body Double
 
+[![BloodPkg](https://bloodpkg.org/badge/dhanushnehru/bodydouble.svg)](https://bloodpkg.org/pkg/dhanushnehru/bodydouble/)
+
 **One 1 MB program that stands in for Redis, S3, a mail server and a webhook catcher while you build and test.**
 
 Your app keeps its normal clients. You only change the addresses.
